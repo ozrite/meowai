@@ -113,7 +113,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
     [detail, selectedKey],
   );
 
-  const totalModelBytes = models.reduce((n, m) => n + (m.active ? m.totalBytes : 0), 0);
+  const totalModelBytes = models.reduce((n, m) => n + m.totalBytes, 0);
   const readyCount = models.filter((m) => m.ready).length;
 
   return (
