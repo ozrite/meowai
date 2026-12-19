@@ -185,6 +185,7 @@ export function Sidebar({
 }
 
 export const THEMES = [
+  { id: "unsloth", label: "Unsloth", swatch: "linear-gradient(135deg,#94e970,#f6d160)" },
   { id: "amethyst", label: "Amethyst", swatch: "linear-gradient(135deg,#8a6cff,#52cfff)" },
   { id: "ocean", label: "Ocean", swatch: "linear-gradient(135deg,#3a8bff,#38d6cc)" },
   { id: "jade", label: "Jade", swatch: "linear-gradient(135deg,#20b27f,#4abee8)" },

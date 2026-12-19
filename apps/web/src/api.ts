@@ -1,6 +1,6 @@
 import type {
   Artifact, Bootstrap, ChatMessage, DoctorReport, Extension, HubModelDetail, HubPreset,
-  HubSearchItem, Inventory, ModelGroupView, Overview, PublicKey, Settings,
+  HubSearchItem, Inventory, ModelGroupView, Overview, PublicKey, Settings, ToolCallResponse, ToolInfo,
 } from './types';
 
 const KEY_STORAGE = 'meowai.apiKey';
@@ -125,12 +125,24 @@ export const api = {
   toggleExtension: (id: string, enabled: boolean) =>
     request<{ extension: Extension }>(`/api/extensions/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) }),
   deleteExtension: (id: string) => request<{ removed: boolean }>(`/api/extensions/${id}`, { method: 'DELETE' }),
+
+  /** Enabled agent tools (built-ins + MCP servers) the model may call. */
+  tools: () => request<{ tools: ToolInfo[] }>('/api/tools'),
+  callTool: (name: string, input: unknown) =>
+    request<ToolCallResponse>('/api/tools/call', { method: 'POST', body: JSON.stringify({ name, arguments: input }) }),
 };
+
+export interface ToolCallDelta {
+  id?: string;
+  name: string;
+  arguments: string;
+}
 
 export interface StreamHandlers {
   onDelta: (text: string) => void;
   onReasoning: (text: string) => void;
-  onToolCall: (name: string, args: string) => void;
+  /** Fired once per stream when the model requested tool calls. */
+  onToolCalls?: (calls: ToolCallDelta[]) => void;
   onUsage: (usage: { promptTokens?: number; completionTokens?: number }) => void;
   onDone: () => void;
 }
@@ -143,6 +155,10 @@ export interface StreamOptions {
   thinking?: boolean;
   /** Optional system prompt prepended to the request only. */
   system?: string;
+  /** OpenAI-style tool definitions offered to the model. */
+  tools?: unknown[];
+  /** Raw earlier turns (assistant tool_calls + tool results) appended after the normal wire. */
+  extraMessages?: unknown[];
 }
 
 /**
@@ -157,16 +173,45 @@ export async function streamChat(
   options: StreamOptions = {},
 ): Promise<void> {
   const token = getKey();
-  const wire: Record<string, unknown>[] = messages
-    .filter((m) => !m.error && !m.pending && (m.role === 'user' || m.role === 'assistant' || m.role === 'system'))
-    .map((m) => {
-      const base: Record<string, unknown> = { role: m.role, content: m.content };
-      if (m.assistantToolCalls?.length) base.tool_calls = m.assistantToolCalls;
-      return base;
-    });
+  // Rebuild a valid OpenAI wire from stored chat messages. A finished assistant
+  // message that used tools is expanded into: assistant(tool_calls) → tool
+  // results → assistant(final answer), so the model sees its own history.
+  const built: Record<string, unknown>[] = [];
+  for (const m of messages) {
+    if (m.error || m.pending || !(m.role === 'user' || m.role === 'assistant' || m.role === 'system')) continue;
+    if (m.role === 'assistant') {
+      const done = (m.toolCalls ?? []).filter((tc) => !!tc.id);
+      if (done.length) {
+        built.push({
+          role: 'assistant',
+          content: '',
+          tool_calls: done.map((tc) => ({
+            id: tc.id,
+            type: 'function',
+            function: { name: tc.name, arguments: tc.arguments || '{}' },
+          })),
+        });
+        for (const tc of done) {
+          built.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: tc.error ? `Error: ${tc.error}` : tc.output ?? '',
+          });
+        }
+        if (m.content) built.push({ role: 'assistant', content: m.content });
+        continue;
+      }
+      if (!m.content) continue;
+      built.push({ role: 'assistant', content: m.content });
+      continue;
+    }
+    built.push({ role: m.role, content: m.content });
+  }
+  const wire: Record<string, unknown>[] = built;
   const system = options.system?.trim();
   if (system) wire.unshift({ role: 'system', content: system });
 
+  const allMessages: Record<string, unknown>[] = [...wire, ...((options.extraMessages as Record<string, unknown>[] | undefined) ?? [])];
   const res = await fetch(`${apiBase()}/v1/chat/completions`, {
     method: 'POST',
     signal,
@@ -176,12 +221,13 @@ export async function streamChat(
     },
     body: JSON.stringify({
       model,
-      messages: wire,
+      messages: allMessages,
       stream: true,
       stream_options: { include_usage: true },
       temperature: options.temperature ?? 0.7,
       max_tokens: options.maxTokens ?? 1024,
       chat_template_kwargs: { enable_thinking: options.thinking ?? false },
+      ...(options.tools?.length ? { tools: options.tools, tool_choice: 'auto' } : {}),
     }),
   });
   if (!res.ok) throw new ApiError(res.status, await extractError(res));
@@ -191,6 +237,7 @@ export async function streamChat(
   const decoder = new TextDecoder();
   let buffer = '';
   let sawDone = false;
+  const toolAcc = new Map<number, ToolCallDelta>();
 
   const handleLine = (line: string) => {
     const trimmed = line.trim();
@@ -217,7 +264,12 @@ export async function streamChat(
     if (typeof delta.content === 'string' && delta.content) handlers.onDelta(delta.content);
     if (Array.isArray(delta.tool_calls)) {
       for (const call of delta.tool_calls) {
-        handlers.onToolCall(call.function?.name ?? call.name ?? '', call.function?.arguments ?? call.arguments ?? '');
+        const idx = typeof call.index === 'number' ? call.index : toolAcc.size;
+        const cur = toolAcc.get(idx) ?? { id: undefined, name: '', arguments: '' };
+        if (call.id) cur.id = call.id;
+        cur.name += call.function?.name ?? call.name ?? '';
+        cur.arguments += call.function?.arguments ?? call.arguments ?? '';
+        toolAcc.set(idx, cur);
       }
     }
   };
@@ -236,6 +288,11 @@ export async function streamChat(
   if (buffer) handleLine(buffer);
   if (!sawDone) {
     /* some servers close without [DONE]; treat as complete */
+  }
+  if (toolAcc.size) {
+    handlers.onToolCalls?.(
+      [...toolAcc.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => c),
+    );
   }
   handlers.onDone();
 }

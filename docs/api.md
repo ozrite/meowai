@@ -36,7 +36,9 @@ Default base: `http://127.0.0.1:18787`. All `/api/*` and `/v1/*` requests need
 | GET | `/api/extensions` | extensions | `{extensions}` |
 | POST | `/api/extensions` | extensions | `{kind, name, description?, config?, enabled?, source?, version?}` → `{extension}` |
 | PATCH | `/api/extensions/{id}` | extensions | `{enabled}` → `{extension}` |
-| DELETE | `/api/extensions/{id}` | extensions | `{removed}` |
+| DELETE | `/api/extensions/{id}` | extensions | `{removed}` (built-in tools can be toggled, not removed) |
+| GET | `/api/tools` | chat | enabled agent tools (built-in + MCP) as OpenAI-style function definitions |
+| POST | `/api/tools/call` | extensions | `{name, arguments}` → `{ok, name, result}` or `{ok:false, name, error}` |
 | GET | `/api/settings` | admin | daemon configuration summary |
 
 ## OpenAI-compatible

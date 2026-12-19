@@ -56,6 +56,7 @@ export default function ExtensionsPage({ ctx }: { ctx: AppCtx }) {
     try {
       const res = await api.toggleExtension(ext.id, !ext.enabled);
       setItems((prev) => prev.map((e) => (e.id === ext.id ? res.extension : e)));
+      window.dispatchEvent(new Event("meowai-tools-changed"));
     } catch (e) {
       setItems((prev) => prev.map((it) => (it.id === ext.id ? ext : it)));
       ctx.toast(errText(e), "bad");
@@ -69,6 +70,7 @@ export default function ExtensionsPage({ ctx }: { ctx: AppCtx }) {
     try {
       await api.deleteExtension(ext.id);
       setItems((prev) => prev.filter((e) => e.id !== ext.id));
+      window.dispatchEvent(new Event("meowai-tools-changed"));
       setRemoveTarget(null);
       ctx.toast("Extension removed.", "ok");
     } catch (e) {
@@ -128,6 +130,7 @@ export default function ExtensionsPage({ ctx }: { ctx: AppCtx }) {
         const exists = prev.some((e) => e.id === res.extension.id);
         return exists ? prev.map((e) => (e.id === res.extension.id ? res.extension : e)) : [...prev, res.extension];
       });
+      window.dispatchEvent(new Event("meowai-tools-changed"));
       ctx.toast(form.id ? "Extension updated." : "Extension installed.", "ok");
       setFormOpen(false);
     } catch (e) {
@@ -220,7 +223,7 @@ export default function ExtensionsPage({ ctx }: { ctx: AppCtx }) {
                   {ext.description || "No description provided."}
                 </p>
                 <div className="row" style={{ gap: 5, flexWrap: "wrap" }}>
-                  <span className="pill">{ext.source || "local"}</span>
+                  <span className="pill">{ext.source === "builtin" ? "built-in" : ext.source || "local"}</span>
                   {ext.version ? <span className="pill">v{ext.version}</span> : null}
                   <span className="pill">{ext.enabled ? "enabled" : "disabled"}</span>
                 </div>
@@ -237,12 +240,18 @@ export default function ExtensionsPage({ ctx }: { ctx: AppCtx }) {
                     {ext.id}
                   </span>
                   <div className="row" style={{ gap: 6 }}>
-                    <button className="btn ghost sm" disabled={busy === ext.id} onClick={() => startEdit(ext)}>
-                      Edit
-                    </button>
-                    <button className="btn ghost danger sm" disabled={busy === ext.id} onClick={() => setRemoveTarget(ext)}>
-                      Remove
-                    </button>
+                    {ext.source === "builtin" ? (
+                      <span className="tiny muted">Built-in tool · toggle to enable or disable</span>
+                    ) : (
+                      <>
+                        <button className="btn ghost sm" disabled={busy === ext.id} onClick={() => startEdit(ext)}>
+                          Edit
+                        </button>
+                        <button className="btn ghost danger sm" disabled={busy === ext.id} onClick={() => setRemoveTarget(ext)}>
+                          Remove
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
               </article>

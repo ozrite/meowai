@@ -125,7 +125,7 @@ For each variant the daemon knows the file sizes (and full GGUF metadata once th
 | `offload` | Disk-stream only | Part lives in RAM/SSD; slow tokens, no OOM guarantee |
 | `too_big` | Too big | Larger than budget; can only be attempted as streaming |
 
-When loading, the engine decides GPU vs CPU execution automatically. GPU mode passes `--gpu-layers auto --fit on --fit-target <reserve> --fit-ctx 4096` so llama.cpp adapts to the memory actually available; CPU-only or oversized models use `--gpu-layers 0 --fit off` with tuned thread count. Extensions, MCP servers, skills, and tools are stored in the ledger (`db/meowai.db`) and managed from the UI or API — no loose config files.
+When loading, the engine decides GPU vs CPU execution automatically. GPU mode passes `--gpu-layers auto --fit on --fit-target <reserve> --fit-ctx 4096` so llama.cpp adapts to the memory actually available; CPU-only or oversized models use `--gpu-layers 0 --fit off` with tuned thread count. For sparse-MoE models that exceed free memory, the **Stream Engine** ([docs/stream-engine.md](docs/stream-engine.md)) sizes a hot-expert cache, keeps cold experts streaming directly from SSD, lazily maps Engram tables where supported, and automatically falls back to the standard profile if llama.cpp rejects a flag. Extensions, MCP servers, skills, and tools are stored in the ledger (`db/meowai.db`) and managed from the UI or API — no loose config files.
 
 ---
 
@@ -138,8 +138,9 @@ When loading, the engine decides GPU vs CPU execution automatically. GPU mode pa
 | **Presets** | Qwen4 35B-A3B Uncensored, Qwen3.5 4B UNCENSORED heretic, Qwen3.5 0.8B (quick test), DeepSeek V4.1 Flash 1214, Kimi K3 |
 | **Keys** (`keys.rs`) | Argon2id-hashed keys (`mk_…`), prefix lookup, scopes, revocation, last-used timestamps, loopback-only `/api/bootstrap` for the desktop |
 | **Ledger** (`db.rs`, `inventory.rs`) | SQLite WAL, artifact state machine, reconcile/repair, doctor checks |
-| **Extensions** | Add/edit/toggle/remove `feature`, `mcp`, `skill`, and `tool` records stored in the ledger |
-| **Web UI** (`apps/web`) | React 19 + Vite. Chat with streaming markdown/reasoning/tool calls, Model Hub (library, presets, HF search, quant fit), API keys, extensions, Activity/doctor/repair, Settings. Five accent themes × light/dark, keyboard ⌘/Ctrl+J |
+| **Extensions** | Add/edit/toggle/remove `feature`, `mcp`, `skill`, and `tool` records stored in the ledger. Ships 8 built-in agent tools (web search, web fetch, headless Chrome, open-in-browser, read/list/write files inside your home folder, shell) plus stdio MCP servers — see [docs/agent-tools.md](docs/agent-tools.md) |
+| **Agent tools** (`tools.rs`) | Model-initiated tool calls during chat: DuckDuckGo search, page fetch, real headless Chrome (read/HTML/screenshot), desktop browser open, home-scoped file access, opt-in write/shell, MCP `tools/list` + `tools/call`. Bounded 4-round loop, inline tool step cards, `GET /api/tools` + `POST /api/tools/call` |
+| **Web UI** (`apps/web`) | React 19 + Vite, Unsloth-style Studio outlook. Chat with streaming markdown/reasoning/tool calls, rename/delete chats, prominent model selector in the composer, Thinking & Agent tools pills, live working animation, Model Hub (library, presets, HF search, quant fit), API keys, extensions, Storage & Health/doctor/repair, Settings. Six accent themes (Unsloth default) × light/dark, keyboard ⌘/Ctrl+J |
 | **CLI** (`scripts/meowai`, `meowd`) | setup, start/stop/status, models, load/unload, install, search, presets, ask, keys, endpoints, doctor, repair, backup, update, uninstall |
 | **Desktop** (`apps/desktop`) | Tauri v2 shell option (see below) |
 
@@ -167,7 +168,7 @@ Environment: `MEOWAI_HOME`, `MEOWAI_BIND`, `MEOWAI_LLAMA_SERVER`, `MEOWAI_HF_END
 ## Development
 
 ```bash
-cargo test --workspace                     # 13 unit tests: fit, hardware, gguf, hub grouping, inventory
+cargo test --workspace                     # 22 unit tests: fit, hardware, gguf, hub grouping, inventory, Stream planner, MCP helpers
 cargo build -p meowd
 npm install
 npm run typecheck                          # strict TypeScript
@@ -187,20 +188,23 @@ bundle/dmg/MeowAI_0.1.0_aarch64.dmg
 Layout:
 
 ```
-crates/meow-core/       library: config, db, hardware, gguf, fit, inventory, keys, hub, engine, server
+crates/meow-core/       library: config, db, hardware, gguf, fit, inventory, keys, hub, engine, stream, tools, server
 crates/meowd/           daemon binary + CLI
 apps/web/               React 19 + Vite UI (built and served by meowd)
 apps/desktop/           Tauri v2 desktop shell + bundled runtime sidecar (optional)
 scripts/meowai          bash CLI wrapper
 scripts/bootstrap-llama.sh
 scripts/build-desktop.sh
-docs/                   architecture, API reference, extending, roadmap
+scripts/mcp-demo-server.mjs   tiny example MCP stdio server
+docs/                   architecture, API reference, extending, agent tools, Stream Engine, roadmap
 .github/workflows/      CI
 ```
 
 More:
 - [docs/architecture.md](docs/architecture.md) — how the pieces fit, ledger design, download and engine lifecycle, security model
 - [docs/api.md](docs/api.md) — REST API and OpenAI-compatible endpoints
+- [docs/agent-tools.md](docs/agent-tools.md) — built-in agent tools, safety boundaries, the tool loop, and MCP servers
+- [docs/stream-engine.md](docs/stream-engine.md) — running large sparse-MoE models in limited unified memory
 - [docs/extending.md](docs/extending.md) — adding presets, MCP servers, skills, features, backends
 - [docs/roadmap.md](docs/roadmap.md) — roadmap and research direction (tiered MoE runtime, MLX, SSD streaming)
 

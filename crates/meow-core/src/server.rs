@@ -34,6 +34,7 @@ use crate::{
     hub::{self, Hub, HubModelDetail, HubPreset},
     inventory::{self, DoctorReport, IncompleteGroup, InventoryStats, OrphanFile},
     keys::{AuthInfo, KeyManager, ALL_SCOPES},
+    tools,
     VERSION,
 };
 
@@ -56,6 +57,9 @@ impl AppState {
         keys.ensure_local_key()?;
         let reconcile = inventory::reconcile(&config, &db)?;
         tracing::info!(%reconcile.ready, %reconcile.registered_local, "artifact ledger reconciled");
+        if let Err(e) = tools::ensure_builtins(&db) {
+            tracing::warn!("could not register builtin tools: {e:#}");
+        }
         let hub = Hub::new(config.clone(), db.clone())?;
         let engine = Engine::new(config.clone(), db.clone())?;
         let hardware = hardware::capture(&config.home);
@@ -171,6 +175,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/extensions/{id}",
             patch(patch_extension).delete(delete_extension),
         )
+        .route("/api/tools", get(list_tools))
+        .route("/api/tools/call", post(call_tool))
         .route("/api/settings", get(settings_view))
         .route("/v1/models", get(openai_models))
         .route("/v1/models/{id}", get(openai_model_one))
@@ -1039,6 +1045,7 @@ async fn save_extension(
         updated_at: now,
     };
     state.db.save_extension(&ext).map_err(ApiError::internal)?;
+    tools::invalidate_mcp_cache(&id);
     Ok(Json(json!({ "extension": ext })))
 }
 
@@ -1061,6 +1068,7 @@ async fn patch_extension(
     if !changed {
         return Err(ApiError::not_found("extension not found"));
     }
+    tools::invalidate_mcp_cache(&id);
     let ext = state.db.get_extension(&id).map_err(ApiError::internal)?;
     Ok(Json(json!({ "extension": ext })))
 }
@@ -1071,11 +1079,45 @@ async fn delete_extension(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     require(&auth, "extensions")?;
+    if let Some(ext) = state.db.get_extension(&id).map_err(ApiError::internal)? {
+        if ext.source == "builtin" {
+            return Err(ApiError::bad(
+                "Built-in tools can be turned off but not deleted. Toggle them off in Extensions instead.",
+            ));
+        }
+    }
     let removed = state.db.delete_extension(&id).map_err(ApiError::internal)?;
+    tools::invalidate_mcp_cache(&id);
     if !removed {
         return Err(ApiError::not_found("extension not found"));
     }
     Ok(Json(json!({ "removed": true, "id": id })))
+}
+
+// ---- agent tools (internet, browser, computer, MCP) -----------------------
+
+async fn list_tools(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+) -> ApiResult<Json<Value>> {
+    require(&auth, "chat")?;
+    let tools = tools::all_tools(&state.db).await;
+    Ok(Json(json!({ "tools": tools })))
+}
+
+async fn call_tool(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+    Json(req): Json<tools::ToolCall>,
+) -> ApiResult<Json<Value>> {
+    // Tools can read the computer and browse the web, so invoking them requires
+    // the "extensions" scope (the desktop session key has it; chat-only keys don't).
+    require(&auth, "extensions")?;
+    let name = req.name.clone();
+    match tools::execute_tool(&state.config, &state.db, &name, req.arguments).await {
+        Ok(result) => Ok(Json(json!({ "ok": true, "name": name, "result": result }))),
+        Err(e) => Ok(Json(json!({ "ok": false, "name": name, "error": format!("{e:#}") }))),
+    }
 }
 
 async fn settings_view(

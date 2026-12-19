@@ -1,0 +1,1181 @@
+//! Agent tools for MeowAI.
+//!
+//! Built-in tools let a local model search the web, read pages through a real
+//! headless Chrome, open links, read/write files under the user's home and
+//! (explicitly opt-in) run shell commands. Stdio MCP servers registered as
+//! extensions are spawned on demand and their tools are merged into the tool
+//! list exposed to the model.
+//!
+//! Every tool is individually toggleable in the Extensions page (each builtin
+//! is stored as an extension row with source = "builtin"). Dangerous tools
+//! (shell, write_file) are disabled by default and must be enabled by the user.
+
+use anyhow::{anyhow, bail, Context, Result};
+use parking_lot::Mutex;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+use crate::config::Config;
+use crate::db::{now_secs, Db, Extension};
+
+const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 MeowAI/0.1";
+const MAX_FETCH_CHARS: usize = 12_000;
+const MAX_FILE_CHARS: usize = 16_000;
+const MAX_TOOL_CHARS: usize = 20_000;
+
+// ---- builtin definitions ------------------------------------------------
+
+pub struct BuiltinDef {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub group: &'static str,
+    pub default_enabled: bool,
+    pub parameters: fn() -> Value,
+}
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    let mut v = json!({ "type": "object", "properties": props });
+    if !required.is_empty() {
+        v["required"] = json!(required);
+    }
+    v
+}
+
+pub fn builtin_defs() -> Vec<BuiltinDef> {
+    vec![
+        BuiltinDef {
+            id: "builtin.web_search",
+            name: "web_search",
+            title: "Web search",
+            description: "Search the public web (DuckDuckGo) and return titles, URLs and snippets. Use this for current events, prices, releases, documentation lookups — anything that needs fresh internet information.",
+            group: "Internet",
+            default_enabled: true,
+            parameters: || {
+                obj(
+                    json!({
+                        "query": { "type": "string", "description": "Search query, e.g. 'Qwen4 35B uncensored GGUF'" },
+                        "maxResults": { "type": "integer", "minimum": 1, "maximum": 10, "description": "How many results to return (default 5)" }
+                    }),
+                    &["query"],
+                )
+            },
+        },
+        BuiltinDef {
+            id: "builtin.web_fetch",
+            name: "web_fetch",
+            title: "Web fetch",
+            description: "Download a web page over HTTP(S) and return its readable text (HTML stripped). Use after web_search, or when the user gives a URL to read.",
+            group: "Internet",
+            default_enabled: true,
+            parameters: || obj(json!({ "url": { "type": "string", "description": "Absolute http:// or https:// URL" } }), &["url"]),
+        },
+        BuiltinDef {
+            id: "builtin.browser",
+            name: "browser",
+            title: "Browser (Chrome headless)",
+            description: "Open a page in a real headless Chrome browser, execute its JavaScript and return the rendered page text (action='read'), rendered HTML (action='html'), or save a PNG screenshot inside the MeowAI home (action='screenshot').",
+            group: "Browser",
+            default_enabled: true,
+            parameters: || {
+                obj(
+                    json!({
+                        "url": { "type": "string", "description": "Absolute http:// or https:// URL to open" },
+                        "action": { "type": "string", "enum": ["read", "html", "screenshot"], "description": "read = rendered text (default), html = rendered DOM, screenshot = PNG file path" }
+                    }),
+                    &["url"],
+                )
+            },
+        },
+        BuiltinDef {
+            id: "builtin.browser_open",
+            name: "browser_open",
+            title: "Open link in your browser",
+            description: "Open a URL in the computer's default web browser (e.g. to show the user a page you found or built).",
+            group: "Browser",
+            default_enabled: true,
+            parameters: || obj(json!({ "url": { "type": "string", "description": "Absolute http:// or https:// URL" } }), &["url"]),
+        },
+        BuiltinDef {
+            id: "builtin.read_file",
+            name: "read_file",
+            title: "Read file",
+            description: "Read a UTF-8 text file on this computer (home folder and below only). Relative paths resolve against your home folder.",
+            group: "Computer",
+            default_enabled: true,
+            parameters: || obj(json!({ "path": { "type": "string", "description": "File path, absolute or relative to your home folder" } }), &["path"]),
+        },
+        BuiltinDef {
+            id: "builtin.list_dir",
+            name: "list_dir",
+            title: "List folder",
+            description: "List files and folders inside a directory on this computer (home folder and below only).",
+            group: "Computer",
+            default_enabled: true,
+            parameters: || obj(json!({ "path": { "type": "string", "description": "Directory path (defaults to your home folder)" } }), &[]),
+        },
+        BuiltinDef {
+            id: "builtin.write_file",
+            name: "write_file",
+            title: "Write file",
+            description: "Create or overwrite a text file on this computer (home folder and below only; sensitive folders like ~/.ssh are blocked). Off by default — enable in Extensions when you want the model to edit files.",
+            group: "Computer",
+            default_enabled: false,
+            parameters: || {
+                obj(
+                    json!({
+                        "path": { "type": "string", "description": "File path, absolute or relative to your home folder" },
+                        "content": { "type": "string", "description": "Full text content to write" }
+                    }),
+                    &["path", "content"],
+                )
+            },
+        },
+        BuiltinDef {
+            id: "builtin.run_command",
+            name: "run_command",
+            title: "Run shell command",
+            description: "Run a shell command on this computer (/bin/sh -c) with a timeout and return stdout, stderr and exit code. Powerful — disabled by default; enable in Extensions to let the model work on the computer itself.",
+            group: "Computer",
+            default_enabled: false,
+            parameters: || {
+                obj(
+                    json!({
+                        "command": { "type": "string", "description": "Shell command to run" },
+                        "timeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 60, "description": "Timeout in seconds (default 20, max 60)" }
+                    }),
+                    &["command"],
+                )
+            },
+        },
+    ]
+}
+
+fn builtin_by_id(id: &str) -> Option<BuiltinDef> {
+    builtin_defs().into_iter().find(|d| d.id == id)
+}
+
+// ---- listing / registration ---------------------------------------------
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolListing {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub parameters: Value,
+    /// "builtin" | "mcp"
+    pub kind: String,
+    pub server: Option<String>,
+    pub extension_id: String,
+    pub group: String,
+}
+
+/// Make sure every builtin tool has a row in the extensions table so the user
+/// can toggle it in the UI. Existing rows are left untouched (keeps toggles).
+pub fn ensure_builtins(db: &Db) -> Result<usize> {
+    let now = now_secs();
+    let mut created = 0;
+    for def in builtin_defs() {
+        if db.get_extension(def.id)?.is_none() {
+            let ext = Extension {
+                id: def.id.to_string(),
+                kind: "tool".to_string(),
+                name: def.title.to_string(),
+                description: def.description.to_string(),
+                config: json!({ "tool": def.name, "group": def.group, "builtin": true }),
+                enabled: def.default_enabled,
+                source: "builtin".to_string(),
+                version: Some(crate::VERSION.to_string()),
+                installed_at: now,
+                updated_at: now,
+            };
+            db.save_extension(&ext)?;
+            created += 1;
+        }
+    }
+    Ok(created)
+}
+
+/// All currently enabled tools: builtin + tools discovered from enabled MCP servers.
+pub async fn all_tools(db: &Db) -> Vec<ToolListing> {
+    if let Err(e) = ensure_builtins(db) {
+        tracing::warn!("could not register builtin tools: {e:#}");
+    }
+    let exts = db.list_extensions().unwrap_or_default();
+    let mut out = Vec::new();
+    for def in builtin_defs() {
+        let enabled = exts
+            .iter()
+            .find(|e| e.id == def.id)
+            .map(|e| e.enabled)
+            .unwrap_or(def.default_enabled);
+        if enabled {
+            out.push(ToolListing {
+                name: def.name.to_string(),
+                title: def.title.to_string(),
+                description: def.description.to_string(),
+                parameters: (def.parameters)(),
+                kind: "builtin".to_string(),
+                server: None,
+                extension_id: def.id.to_string(),
+                group: def.group.to_string(),
+            });
+        }
+    }
+    for ext in exts.iter().filter(|e| e.kind == "mcp" && e.enabled) {
+        match list_mcp_tools(ext).await {
+            Ok(tools) => {
+                for t in tools {
+                    out.push(ToolListing {
+                        name: mcp_function_name(&ext.name, &t.name),
+                        title: t.name.clone(),
+                        description: format!("[MCP: {}] {}", ext.name, t.description),
+                        parameters: t.input_schema.clone(),
+                        kind: "mcp".to_string(),
+                        server: Some(ext.name.clone()),
+                        extension_id: ext.id.clone(),
+                        group: "MCP".to_string(),
+                    });
+                }
+            }
+            Err(e) => {
+                tracing::warn!("MCP server '{}' is unavailable: {e:#}", ext.name);
+            }
+        }
+    }
+    out
+}
+
+// ---- execution ----------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+pub async fn execute_tool(cfg: &Config, db: &Db, name: &str, arguments: Value) -> Result<Value> {
+    let args: Value = match arguments {
+        Value::String(s) if !s.trim().is_empty() => serde_json::from_str(&s).unwrap_or(json!({})),
+        Value::Null => json!({}),
+        other => other,
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("tool name is empty");
+    }
+    if name.starts_with("mcp__") {
+        return execute_mcp_tool(db, name, args).await;
+    }
+    let def = builtin_defs()
+        .into_iter()
+        .find(|d| d.name == name)
+        .ok_or_else(|| anyhow!("unknown tool '{}'", name))?;
+    let enabled = db
+        .get_extension(def.id)?
+        .map(|e| e.enabled)
+        .unwrap_or(def.default_enabled);
+    if !enabled {
+        bail!(
+            "The '{}' tool is currently disabled. Enable it in the Extensions page (or ask the user to).",
+            def.title
+        );
+    }
+    match def.id {
+        "builtin.web_search" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let max = args.get("maxResults").and_then(|v| v.as_u64()).unwrap_or(5).clamp(1, 10) as usize;
+            web_search(q, max).await
+        }
+        "builtin.web_fetch" => web_fetch(args.get("url").and_then(|v| v.as_str()).unwrap_or("")).await,
+        "builtin.browser" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
+            browser(cfg, url, action).await
+        }
+        "builtin.browser_open" => browser_open(args.get("url").and_then(|v| v.as_str()).unwrap_or("")).await,
+        "builtin.read_file" => read_file(args.get("path").and_then(|v| v.as_str()).unwrap_or("")),
+        "builtin.list_dir" => list_dir(args.get("path").and_then(|v| v.as_str()).unwrap_or("")),
+        "builtin.write_file" => write_file(
+            args.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+            args.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+        ),
+        "builtin.run_command" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let timeout = args.get("timeoutSeconds").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 60);
+            run_command(cmd, timeout).await
+        }
+        other => bail!("tool '{}' is not implemented", other),
+    }
+}
+
+// ---- HTTP helper --------------------------------------------------------
+
+fn http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(25))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::limited(8))
+        .user_agent(UA)
+        .build()
+        .context("could not create HTTP client")
+}
+
+fn normalize_url(input: &str) -> Result<String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        bail!("url is required");
+    }
+    if !raw.starts_with("http://") && !raw.starts_with("https://") {
+        bail!("url must start with http:// or https:// (got '{}')", raw);
+    }
+    Ok(raw.to_string())
+}
+
+// ---- web_search ---------------------------------------------------------
+
+fn html_decode(s: &str) -> String {
+    let mut out = s
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .replace("&#x2F;", "/")
+        .replace("&#47;", "/");
+    if let Ok(re) = Regex::new(r"&#(x?[0-9A-Fa-f]+);") {
+        out = re
+            .replace_all(&out, |c: &regex::Captures| {
+                let raw = c.get(1).map(|m| m.as_str()).unwrap_or("");
+                let code = if let Some(hex) = raw.strip_prefix('x').or_else(|| raw.strip_prefix('X')) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    raw.parse::<u32>().ok()
+                };
+                code.and_then(char::from_u32).map(|ch| ch.to_string()).unwrap_or_default()
+            })
+            .into_owned();
+    }
+    out
+}
+
+fn strip_tags(html: &str) -> String {
+    let mut s = html.to_string();
+    for pat in [
+        r"(?is)<script[^>]*>.*?</script>",
+        r"(?is)<style[^>]*>.*?</style>",
+        r"(?is)<noscript[^>]*>.*?</noscript>",
+        r"(?is)<svg[^>]*>.*?</svg>",
+        r"(?is)<template[^>]*>.*?</template>",
+    ] {
+        if let Ok(re) = Regex::new(pat) {
+            s = re.replace_all(&s, " ").into_owned();
+        }
+    }
+    if let Ok(re) = Regex::new(r"(?s)<[^>]+>") {
+        s = re.replace_all(&s, " ").into_owned();
+    }
+    let decoded = html_decode(&s);
+    if let Ok(ws) = Regex::new(r"\s+") {
+        ws.replace_all(&decoded, " ").trim().to_string()
+    } else {
+        decoded.trim().to_string()
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> (String, bool) {
+    let count = s.chars().count();
+    if count <= max {
+        (s.to_string(), false)
+    } else {
+        (s.chars().take(max).collect(), true)
+    }
+}
+
+fn decode_redirect(href: &str) -> String {
+    let href = html_decode(href.trim());
+    let url = if let Some(rest) = href.strip_prefix("//") {
+        format!("https://{}", rest)
+    } else {
+        href.clone()
+    };
+    if let Some(pos) = url.find("uddg=") {
+        let after = &url[pos + 5..];
+        let enc = after.split('&').next().unwrap_or(after);
+        if let Ok(dec) = urlencoding::decode(enc) {
+            return dec.into_owned();
+        }
+    }
+    // Relative DDG links are not useful to the model.
+    if url.starts_with('/') {
+        format!("https://duckduckgo.com{}", url)
+    } else {
+        url
+    }
+}
+
+async fn web_search(query: &str, max: usize) -> Result<Value> {
+    let q = query.trim();
+    if q.is_empty() {
+        bail!("query is required");
+    }
+    let client = http_client()?;
+    let url = format!("https://html.duckduckgo.com/html/?q={}", urlencoding::encode(q));
+    let resp = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .send()
+        .await
+        .context("could not reach the search engine (check internet access)")?;
+    let status = resp.status();
+    let html = resp.text().await.context("could not read the search results")?;
+    if !status.is_success() {
+        bail!("search engine returned HTTP {}", status.as_u16());
+    }
+
+    let tag_re = Regex::new(r#"(?is)<a\b([^>]*)>(.*?)</a>"#)?;
+    let attr_re = Regex::new(r#"(?i)([a-z0-9_-]+)\s*=\s*"([^"]*)""#)?;
+    let mut results: Vec<Value> = Vec::new();
+    for caps in tag_re.captures_iter(&html) {
+        let attrs = &caps[1];
+        let inner = &caps[2];
+        let mut class = String::new();
+        let mut href = String::new();
+        for a in attr_re.captures_iter(attrs) {
+            let k = a[1].to_ascii_lowercase();
+            let v = a[2].to_string();
+            if k == "class" {
+                class = v;
+            } else if k == "href" {
+                href = v;
+            }
+        }
+        if !class.split_whitespace().any(|c| c == "result__a") || href.is_empty() {
+            continue;
+        }
+        let title = strip_tags(inner);
+        if title.is_empty() {
+            continue;
+        }
+        results.push(json!({
+            "title": title,
+            "url": decode_redirect(&href),
+            "snippet": Value::Null,
+        }));
+        if results.len() >= max {
+            break;
+        }
+    }
+
+    // Snippets appear in a separate set of anchors after the titles.
+    let snippet_re = Regex::new(r#"(?is)class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>"#)?;
+    for (i, caps) in snippet_re.captures_iter(&html).enumerate() {
+        if i >= results.len() {
+            break;
+        }
+        let text = strip_tags(&caps[1]);
+        if !text.is_empty() {
+            results[i]["snippet"] = Value::String(text);
+        }
+    }
+
+    if results.is_empty() {
+        // Fallback: DuckDuckGo Lite.
+        let lite_url = format!("https://lite.duckduckgo.com/lite/?q={}", urlencoding::encode(q));
+        if let Ok(r) = client.get(&lite_url).header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9").send().await {
+            if r.status().is_success() {
+                if let Ok(lite) = r.text().await {
+                    let link_re = Regex::new(r#"(?is)<a\b([^>]*)>(.*?)</a>"#)?;
+                    for caps in link_re.captures_iter(&lite) {
+                        let attrs = &caps[1];
+                        let inner = &caps[2];
+                        if !attrs.to_ascii_lowercase().contains("result-link") {
+                            continue;
+                        }
+                        let mut href = String::new();
+                        for a in attr_re.captures_iter(attrs) {
+                            if a[1].eq_ignore_ascii_case("href") {
+                                href = a[2].to_string();
+                            }
+                        }
+                        let title = strip_tags(inner);
+                        if href.is_empty() || title.is_empty() {
+                            continue;
+                        }
+                        results.push(json!({ "title": title, "url": decode_redirect(&href), "snippet": Value::Null }));
+                        if results.len() >= max {
+                            break;
+                        }
+                    }
+                    let snip_re = Regex::new(r#"(?is)class="result-snippet"[^>]*>(.*?)</td>"#)?;
+                    for (i, caps) in snip_re.captures_iter(&lite).enumerate() {
+                        if i >= results.len() {
+                            break;
+                        }
+                        let text = strip_tags(&caps[1]);
+                        if !text.is_empty() {
+                            results[i]["snippet"] = Value::String(text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if results.is_empty() {
+        return Ok(json!({
+            "query": q,
+            "results": [],
+            "note": "The search engine returned no parseable results (it may be rate limiting). Try a shorter query or fetch a known URL with web_fetch."
+        }));
+    }
+    Ok(json!({ "query": q, "results": results }))
+}
+
+// ---- web_fetch ----------------------------------------------------------
+
+async fn web_fetch(url: &str) -> Result<Value> {
+    let url = normalize_url(url)?;
+    let client = http_client()?;
+    let resp = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .send()
+        .await
+        .with_context(|| format!("could not reach {url}"))?;
+    let status = resp.status().as_u16();
+    let final_url = resp.url().to_string();
+    let ctype = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let raw = resp.text().await.with_context(|| format!("could not read {url}"))?;
+    let lower = ctype.to_ascii_lowercase();
+    let (text, truncated) = if lower.contains("html") || raw.trim_start().starts_with('<') {
+        truncate_chars(&strip_tags(&raw), MAX_FETCH_CHARS)
+    } else {
+        truncate_chars(raw.trim(), MAX_FETCH_CHARS)
+    };
+    Ok(json!({
+        "url": final_url,
+        "status": status,
+        "contentType": ctype,
+        "text": text,
+        "truncated": truncated,
+    }))
+}
+
+// ---- browser (headless Chrome) ------------------------------------------
+
+fn which(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+fn find_browser() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("MEOWAI_BROWSER") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Arc.app/Contents/MacOS/Arc",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/microsoft-edge",
+    ];
+    for c in candidates {
+        let p = PathBuf::from(c);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for n in ["google-chrome", "chromium", "chromium-browser", "brave-browser", "microsoft-edge"] {
+        if let Some(p) = which(n) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+async fn browser(cfg: &Config, url: &str, action: &str) -> Result<Value> {
+    let url = normalize_url(url)?;
+    let bin = find_browser().ok_or_else(|| {
+        anyhow!("No Chrome/Chromium-based browser was found on this computer. Install Google Chrome (or set MEOWAI_BROWSER to a Chromium binary) to use the browser tool.")
+    })?;
+    let profile = cfg.home.join("cache").join("chrome-headless");
+    tokio::fs::create_dir_all(&profile).await.ok();
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--headless=new")
+        .arg("--disable-gpu")
+        .arg("--hide-scrollbars")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-background-networking")
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .arg("--window-size=1280,900")
+        .arg("--virtual-time-budget=8000")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+
+    let shot_path = cfg
+        .home
+        .join("cache")
+        .join("browser")
+        .join(format!("{}.png", crate::inventory::stable_id("shot_", &url)));
+    match action {
+        "screenshot" => {
+            if let Some(parent) = shot_path.parent() {
+                tokio::fs::create_dir_all(parent).await.ok();
+            }
+            let _ = std::fs::remove_file(&shot_path);
+            cmd.arg(format!("--screenshot={}", shot_path.display())).arg(&url);
+        }
+        _ => {
+            cmd.arg("--dump-dom").arg(&url);
+        }
+    }
+    let fut = async {
+        let child = cmd.spawn().context("could not start the browser")?;
+        child.wait_with_output().await.context("browser process failed")
+    };
+    let output = match tokio::time::timeout(Duration::from_secs(30), fut).await {
+        Ok(r) => r?,
+        Err(_) => bail!("the browser timed out after 30s opening {url}"),
+    };
+    if action == "screenshot" {
+        if shot_path.is_file() {
+            let size = std::fs::metadata(&shot_path).map(|m| m.len()).unwrap_or(0);
+            return Ok(json!({
+                "url": url,
+                "action": "screenshot",
+                "path": shot_path.display().to_string(),
+                "bytes": size,
+                "browser": bin.display().to_string(),
+            }));
+        }
+        // Some sites never reach network-idle; Chrome may still have written a screenshot.
+        bail!("Chrome did not produce a screenshot for {url}");
+    }
+    let dom = String::from_utf8_lossy(&output.stdout).to_string();
+    if dom.trim().is_empty() {
+        bail!("the browser returned an empty page for {url} (the site may block headless browsers or need longer to load)");
+    }
+    if action == "html" {
+        let (html, truncated) = truncate_chars(&dom, MAX_FETCH_CHARS * 2);
+        return Ok(json!({
+            "url": url,
+            "action": "html",
+            "browser": bin.display().to_string(),
+            "html": html,
+            "truncated": truncated,
+        }));
+    }
+    let (text, truncated) = truncate_chars(&strip_tags(&dom), MAX_FETCH_CHARS);
+    Ok(json!({
+        "url": url,
+        "action": "read",
+        "browser": bin.display().to_string(),
+        "text": text,
+        "truncated": truncated,
+    }))
+}
+
+async fn browser_open(url: &str) -> Result<Value> {
+    let url = normalize_url(url)?;
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = Command::new("/usr/bin/open");
+        c.arg(&url);
+        c
+    } else if cfg!(target_os = "windows") {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", &url]);
+        c
+    } else {
+        let mut c = Command::new("xdg-open");
+        c.arg(&url);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("could not open the default browser")?;
+    Ok(json!({ "opened": url, "note": "Opened in the user's default web browser." }))
+}
+
+// ---- computer: files + shell -------------------------------------------
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Lexically normalize `input` (resolving `~` and relative paths against home).
+fn resolve_home_path(input: &str) -> Result<PathBuf> {
+    let raw = input.trim();
+    let base = home_dir();
+    let candidate = if raw.is_empty() {
+        base.clone()
+    } else if raw == "~" {
+        base.clone()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        base.join(rest)
+    } else {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            base.join(p)
+        }
+    };
+    let mut out = PathBuf::new();
+    for comp in candidate.components() {
+        match comp {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
+fn guard_home_path(path: &Path) -> Result<()> {
+    let home = home_dir();
+    if !path.starts_with(&home) {
+        bail!(
+            "That path is outside your home folder ({}), which MeowAI's filesystem tools are not allowed to touch.",
+            home.display()
+        );
+    }
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    let denied = [
+        "/.ssh",
+        "/.gnupg",
+        "/.aws",
+        "/.kube",
+        "/.netrc",
+        "/.config/gcloud",
+        "/.password-store",
+        "/library/keychains",
+        "/library/cookies",
+        "/.meowai/db",
+        "/.meowai/run",
+        "/.meowai/bin",
+    ];
+    for d in denied {
+        if s.contains(d) {
+            bail!("Access to {} is blocked for safety (credentials and app internals are protected).", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn read_file(path: &str) -> Result<Value> {
+    if path.trim().is_empty() {
+        bail!("path is required");
+    }
+    let p = resolve_home_path(path)?;
+    guard_home_path(&p)?;
+    let meta = std::fs::metadata(&p).with_context(|| format!("could not open {}", p.display()))?;
+    if meta.is_dir() {
+        bail!("{} is a directory — use list_dir", p.display());
+    }
+    let bytes = std::fs::read(&p).with_context(|| format!("could not read {}", p.display()))?;
+    let limit = 64 * 1024;
+    let slice = if bytes.len() > limit { &bytes[..limit] } else { &bytes[..] };
+    let text = String::from_utf8_lossy(slice);
+    let (text, truncated_chars) = truncate_chars(text.trim_end(), MAX_FILE_CHARS);
+    Ok(json!({
+        "path": p.display().to_string(),
+        "bytes": meta.len(),
+        "text": text,
+        "truncated": bytes.len() > limit || truncated_chars,
+    }))
+}
+
+fn list_dir(path: &str) -> Result<Value> {
+    let p = resolve_home_path(path)?;
+    guard_home_path(&p)?;
+    let mut entries: Vec<Value> = Vec::new();
+    let rd = std::fs::read_dir(&p).with_context(|| format!("could not list {}", p.display()))?;
+    let mut items: Vec<(String, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        items.push((name, ent.path()));
+    }
+    items.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+    let total = items.len();
+    for (name, full) in items.into_iter().take(250) {
+        let meta = std::fs::symlink_metadata(&full).ok();
+        let kind = match meta.as_ref().map(|m| m.file_type()) {
+            Some(ft) if ft.is_dir() => "dir",
+            Some(ft) if ft.is_symlink() => "symlink",
+            _ => "file",
+        };
+        entries.push(json!({
+            "name": name,
+            "kind": kind,
+            "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        }));
+    }
+    Ok(json!({ "path": p.display().to_string(), "total": total, "entries": entries }))
+}
+
+fn write_file(path: &str, content: &str) -> Result<Value> {
+    if path.trim().is_empty() {
+        bail!("path is required");
+    }
+    let p = resolve_home_path(path)?;
+    guard_home_path(&p)?;
+    if p.is_dir() {
+        bail!("{} is a directory", p.display());
+    }
+    if content.len() > 400_000 {
+        bail!("content is too large ({} bytes, max 400000)", content.len());
+    }
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    std::fs::write(&p, content).with_context(|| format!("could not write {}", p.display()))?;
+    Ok(json!({ "path": p.display().to_string(), "bytes": content.len(), "written": true }))
+}
+
+async fn run_command(command: &str, timeout_secs: u64) -> Result<Value> {
+    if command.trim().is_empty() {
+        bail!("command is required");
+    }
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(home_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let fut = async {
+        let child = cmd.spawn().context("could not start /bin/sh")?;
+        child.wait_with_output().await.context("command execution failed")
+    };
+    let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), fut).await {
+        Ok(r) => r?,
+        Err(_) => bail!("command timed out after {}s", timeout_secs),
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut combined = String::new();
+    if !stdout.trim().is_empty() {
+        combined.push_str(stdout.trim_end());
+    }
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push_str("\n[stderr]\n");
+        }
+        combined.push_str(stderr.trim_end());
+    }
+    let (output_text, truncated) = truncate_chars(&combined, MAX_TOOL_CHARS);
+    Ok(json!({
+        "exitCode": output.status.code(),
+        "output": output_text,
+        "truncated": truncated,
+    }))
+}
+
+// ---- MCP (Model Context Protocol, stdio) -------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct McpTool {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_schema")]
+    pub input_schema: Value,
+}
+
+fn default_schema() -> Value {
+    json!({ "type": "object", "properties": {} })
+}
+
+#[derive(Clone, Debug)]
+struct McpConfig {
+    command: String,
+    args: Vec<String>,
+    env: HashMap<String, String>,
+    cwd: Option<String>,
+}
+
+fn parse_mcp_config(ext: &Extension) -> Result<McpConfig> {
+    let v = &ext.config;
+    let base = v.get("server").filter(|x| x.is_object()).unwrap_or(v);
+    if base.get("url").is_some() {
+        bail!(
+            "MCP server '{}' uses a remote URL. MeowAI currently launches stdio MCP servers — set config to {{\"command\":\"npx\",\"args\":[\"-y\",\"@modelcontextprotocol/server-filesystem\",\"/path\"]}} instead.",
+            ext.name
+        );
+    }
+    let command = base
+        .get("command")
+        .and_then(|c| c.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "MCP server '{}' has no command. Edit its config JSON to something like {{\"command\":\"npx\",\"args\":[\"-y\",\"@modelcontextprotocol/server-filesystem\",\"/path/to/folder\"]}}",
+                ext.name
+            )
+        })?;
+    let args = base
+        .get("args")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|x| x.as_str().map(|s| s.to_string()).unwrap_or_else(|| x.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut env = HashMap::new();
+    if let Some(o) = base.get("env").and_then(|e| e.as_object()) {
+        for (k, v) in o {
+            env.insert(k.clone(), v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string()));
+        }
+    }
+    let cwd = base
+        .get("cwd")
+        .and_then(|c| c.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty());
+    Ok(McpConfig { command, args, env, cwd })
+}
+
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let out = out.trim_matches('_').to_string();
+    if out.is_empty() {
+        "server".to_string()
+    } else {
+        out.chars().take(24).collect()
+    }
+}
+
+/// OpenAI function names allow [a-zA-Z0-9_-], max 64 chars.
+fn sanitize_fn(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let out: String = out.chars().take(48).collect();
+    if out.is_empty() {
+        "tool".to_string()
+    } else {
+        out
+    }
+}
+
+fn mcp_function_name(server: &str, tool: &str) -> String {
+    let name = format!("mcp__{}__{}", slug(server), sanitize_fn(tool));
+    name.chars().take(64).collect()
+}
+
+async fn read_mcp_response<R: AsyncBufRead + Unpin>(reader: &mut R, id: i64) -> Result<Value> {
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.context("reading from MCP server failed")?;
+        if n == 0 {
+            bail!("the MCP server closed its output before replying (is it installed? try a command like `npx -y ...`)");
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let v: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if v.get("id").and_then(|x| x.as_i64()) != Some(id) {
+            continue;
+        }
+        if let Some(err) = v.get("error") {
+            let msg = err.get("message").and_then(|m| m.as_str()).unwrap_or("unknown error");
+            bail!("MCP server error: {}", msg);
+        }
+        return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+    }
+}
+
+/// Spawn the MCP server, initialize it, run the given (method, params)
+/// requests sequentially, then shut it down.
+async fn mcp_session(cfg: &McpConfig, methods: Vec<(&str, Value)>) -> Result<Vec<Value>> {
+    let fut = async {
+        let mut cmd = Command::new(&cfg.command);
+        cmd.args(&cfg.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        for (k, v) in &cfg.env {
+            cmd.env(k, v);
+        }
+        match &cfg.cwd {
+            Some(cwd) => {
+                cmd.current_dir(cwd);
+            }
+            None => {
+                cmd.current_dir(home_dir());
+            }
+        }
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("could not start MCP server '{}' (command '{}')", cfg.command, cfg.command))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("MCP server has no stdin"))?;
+        let stdout = child.stdout.take().ok_or_else(|| anyhow!("MCP server has no stdout"))?;
+        let mut reader = BufReader::new(stdout);
+
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "meowai", "version": crate::VERSION }
+            }
+        });
+        stdin.write_all(format!("{}\n", init).as_bytes()).await?;
+        stdin.flush().await?;
+        let _init_reply = read_mcp_response(&mut reader, 1).await?;
+
+        stdin
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await?;
+        stdin.flush().await?;
+
+        let mut replies = Vec::new();
+        let mut id: i64 = 2;
+        for (method, params) in methods {
+            let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            stdin.write_all(format!("{}\n", msg).as_bytes()).await?;
+            stdin.flush().await?;
+            replies.push(read_mcp_response(&mut reader, id).await?);
+            id += 1;
+        }
+        let _ = child.kill().await;
+        Ok::<Vec<Value>, anyhow::Error>(replies)
+    };
+    match tokio::time::timeout(Duration::from_secs(30), fut).await {
+        Ok(r) => r,
+        Err(_) => bail!("the MCP server timed out after 30s"),
+    }
+}
+
+fn mcp_cache() -> &'static Mutex<HashMap<String, (i64, Vec<McpTool>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (i64, Vec<McpTool>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_get(ext: &Extension) -> Option<Vec<McpTool>> {
+    let guard = mcp_cache().lock();
+    guard.get(&ext.id).filter(|(t, _)| *t == ext.updated_at).map(|(_, tools)| tools.clone())
+}
+
+fn cache_put(ext: &Extension, tools: &[McpTool]) {
+    mcp_cache().lock().insert(ext.id.clone(), (ext.updated_at, tools.to_vec()));
+}
+
+pub fn invalidate_mcp_cache(ext_id: &str) {
+    mcp_cache().lock().remove(ext_id);
+}
+
+async fn list_mcp_tools(ext: &Extension) -> Result<Vec<McpTool>> {
+    if let Some(hit) = cache_get(ext) {
+        return Ok(hit);
+    }
+    let cfg = parse_mcp_config(ext)?;
+    let replies = mcp_session(&cfg, vec![("tools/list", json!({}))]).await?;
+    let raw = replies
+        .first()
+        .and_then(|r| r.get("tools"))
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut tools = Vec::new();
+    for t in raw {
+        let name = t.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let description = t.get("description").and_then(|d| d.as_str()).unwrap_or("").to_string();
+        let input_schema = t.get("inputSchema").cloned().unwrap_or_else(default_schema);
+        tools.push(McpTool { name, description, input_schema });
+    }
+    cache_put(ext, &tools);
+    Ok(tools)
+}
+
+async fn execute_mcp_tool(db: &Db, fname: &str, args: Value) -> Result<Value> {
+    let rest = fname.strip_prefix("mcp__").unwrap_or(fname);
+    let mut parts = rest.splitn(2, "__");
+    let server_slug = parts.next().unwrap_or("");
+    let tool_san = parts.next().unwrap_or("");
+    let exts = db.list_extensions()?;
+    let ext = exts
+        .iter()
+        .filter(|e| e.kind == "mcp")
+        .find(|e| slug(&e.name) == server_slug)
+        .ok_or_else(|| anyhow!("no MCP server matches '{}'", fname))?;
+    if !ext.enabled {
+        bail!("the MCP server '{}' is disabled. Enable it in Extensions first.", ext.name);
+    }
+    let tools = list_mcp_tools(ext).await?;
+    let tool = tools
+        .iter()
+        .find(|t| sanitize_fn(&t.name) == tool_san)
+        .or_else(|| tools.iter().find(|t| t.name == tool_san))
+        .ok_or_else(|| anyhow!("MCP server '{}' does not expose tool '{}'", ext.name, tool_san))?;
+    let cfg = parse_mcp_config(ext)?;
+    let replies = mcp_session(
+        &cfg,
+        vec![("tools/call", json!({ "name": tool.name, "arguments": args }))],
+    )
+    .await?;
+    Ok(replies.into_iter().next().unwrap_or(Value::Null))
+}

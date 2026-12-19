@@ -325,6 +325,30 @@ export interface ChatToolCall {
   id?: string;
   name: string;
   arguments: string;
+  /** Text returned by the tool, shown under the step while the agent works. */
+  output?: string;
+  error?: string;
+  pending?: boolean;
+  durationMs?: number;
+}
+
+/** A tool the model may call (built-in or discovered from an MCP server). */
+export interface ToolInfo {
+  name: string;
+  title?: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  kind: 'builtin' | 'mcp';
+  server?: string | null;
+  extensionId?: string;
+  group?: string;
+}
+
+export interface ToolCallResponse {
+  ok: boolean;
+  name: string;
+  result?: unknown;
+  error?: string;
 }
 
 export interface ChatMessage {
