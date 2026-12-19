@@ -1,0 +1,611 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { api, ApiError } from "../api";
+import type {
+  HubModelDetail,
+  HubPreset,
+  HubSearchItem,
+  HubVariant,
+  ModelGroupView,
+} from "../types";
+import { formatBytes, timeAgo, cx } from "../lib";
+import { Empty, FitPill, Modal, SectionTitle, Skeleton, StatusPill } from "../components/Ui";
+import type { AppCtx } from "../App";
+
+const STREAM_WARNING: Record<string, string> = {
+  great: "Fits comfortably. Loads fast and leaves headroom for your other work.",
+  good: "Fits with careful context sizing. MeowAI will pick a safe window automatically.",
+  offload: "Part of this model will live in system RAM or stream from SSD. Expect slower tokens, never an OOM.",
+  too_big: "Larger than your free RAM budget. It can stream from disk, but expect very slow generation.",
+};
+
+export function errText(e: unknown): string {
+  if (e instanceof ApiError) return e.message;
+  if (e instanceof Error) return e.message;
+  return String(e);
+}
+
+function findGroup(models: ModelGroupView[], groupId?: string): ModelGroupView | undefined {
+  if (!groupId) return undefined;
+  return models.find((m) => m.groupId === groupId);
+}
+
+export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
+  const [models, setModels] = useState<ModelGroupView[]>([]);
+  const [presets, setPresets] = useState<HubPreset[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState("");
+  const [uncensoredOnly, setUncensoredOnly] = useState(true);
+  const [results, setResults] = useState<HubSearchItem[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [detail, setDetail] = useState<HubModelDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState<string | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+
+  const refresh = useCallback(async () => {
+    try {
+      const res = await api.models();
+      setModels(res.models);
+    } catch (e) {
+      // Keep the last good view; transient daemon start-up errors are common.
+      console.warn("models refresh failed", e);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    api.presets().then(setPresets).catch((e) => ctx.toast(errText(e), "bad"));
+    refresh();
+    const t = window.setInterval(() => {
+      if (document.visibilityState === "visible") refresh();
+    }, 2500);
+    return () => window.clearInterval(t);
+  }, [refresh]);
+
+  const run = async (label: string, fn: () => Promise<unknown>, okMsg?: string) => {
+    setBusy(label);
+    try {
+      await fn();
+      if (okMsg) ctx.toast(okMsg, "ok");
+    } catch (e) {
+      ctx.toast(errText(e), "bad");
+    } finally {
+      setBusy(null);
+      await refresh();
+      await ctx.refresh();
+    }
+  };
+
+  const search = async (q = query) => {
+    const term = q.trim();
+    if (!term) {
+      ctx.toast("Type a model name, author, or keyword to search Hugging Face.", "info");
+      return;
+    }
+    setSearching(true);
+    try {
+      const res = await api.hubSearch(term, 24, uncensoredOnly);
+      setResults(res.items);
+    } catch (e) {
+      ctx.toast(errText(e), "bad");
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const openRepo = async (repoId: string, force = false) => {
+    setDetailLoading(repoId);
+    try {
+      const d = await api.hubModel(repoId, force);
+      setDetail(d);
+      setSelectedKey(d.variants[0]?.key ?? null);
+    } catch (e) {
+      ctx.toast(errText(e), "bad");
+    } finally {
+      setDetailLoading(null);
+    }
+  };
+
+  const selectedVariant: HubVariant | undefined = useMemo(
+    () => detail?.variants.find((v) => v.key === selectedKey) ?? detail?.variants[0],
+    [detail, selectedKey],
+  );
+
+  const totalModelBytes = models.reduce((n, m) => n + (m.active ? m.totalBytes : 0), 0);
+  const readyCount = models.filter((m) => m.ready).length;
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h2>Model Hub</h2>
+          <p className="muted">
+            Search Hugging Face GGUF repos, see how each quant fits <em>this</em> machine, download with resume, then run it
+            locally. Everything lives inside your MeowAI home.
+          </p>
+        </div>
+        <div className="actions">
+          <button className="btn ghost sm" onClick={() => refresh()} title="Refresh local models">
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      {/* Local library */}
+      <section className="section">
+        <SectionTitle
+          title="Your library"
+          sub={
+            models.length
+              ? `${models.length} group${models.length === 1 ? "" : "s"} · ${readyCount} ready · ${formatBytes(totalModelBytes)}`
+              : "No models yet"
+          }
+        />
+
+        {loading && models.length === 0 ? (
+          <div className="grid cards">
+            {[0, 1, 2].map((i) => (
+              <Skeleton key={i} h={170} />
+            ))}
+          </div>
+        ) : models.length === 0 ? (
+          <Empty
+            title="Your library is empty"
+            hint="Pick a curated uncensored preset below, or search Hugging Face for any GGUF repository. A small 0.8B model is a great first test."
+          />
+        ) : (
+          <div className="grid cards">
+            {models.map((m) => {
+              const active = m.active;
+              const filesOpen = !!expanded[m.groupId];
+              const isBusy = busy !== null;
+              return (
+                <article key={m.groupId} className={cx("model-card", m.loaded && "loaded")}>
+                  <div className="row between" style={{ alignItems: "flex-start", gap: 10 }}>
+                    <div className="grow" style={{ minWidth: 0 }}>
+                      <h3 className="ellipsis" title={m.repoId ?? undefined}>
+                        {m.name}
+                      </h3>
+                      <div className="small muted ellipsis" title={`${m.repoId ?? "local"} · ${m.variant ?? m.primaryFile ?? ""}`}>
+                        {m.repoId ?? m.primaryFile ?? "Local file"}
+                      </div>
+                    </div>
+                    <div className="row" style={{ gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      {m.loaded ? (
+                        <StatusPill kind="ok">Live</StatusPill>
+                      ) : m.ready ? (
+                        <StatusPill kind="accent">Ready</StatusPill>
+                      ) : m.status === "failed" ? (
+                        <StatusPill kind="bad">Failed</StatusPill>
+                      ) : m.status === "missing" ? (
+                        <StatusPill kind="bad">Missing files</StatusPill>
+                      ) : m.status === "pending" ? (
+                        <StatusPill kind="warn">Not downloaded</StatusPill>
+                      ) : (
+                        <StatusPill kind="warn">{m.status}</StatusPill>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 10 }}>
+                    {m.quant ? <span className="pill">{m.quant}</span> : null}
+                    <FitPill fit={m.fit} />
+                    {m.fit.isMoe ? <span className="pill">MoE</span> : null}
+                    <span className="pill">{formatBytes(m.totalBytes)}</span>
+                  </div>
+
+                  {active ? (
+                    <div style={{ marginTop: 12 }}>
+                      <div className="row between small">
+                        <span className="muted">
+                          {m.status === "downloading" || m.status === "verifying"
+                            ? m.status === "verifying"
+                              ? "Verifying checksum…"
+                              : "Downloading…"
+                            : "Partial download"}
+                        </span>
+                        <span className="mono">
+                          {Math.floor(m.progress * 100)}% · {formatBytes(m.downloadedBytes)} / {formatBytes(m.totalBytes)}
+                        </span>
+                      </div>
+                      <div className="progress-line">
+                        <span style={{ width: `${Math.max(2, Math.min(100, m.progress * 100))}%` }} />
+                      </div>
+                      {m.status === "downloading" || m.status === "verifying" ? (
+                        <button
+                          className="btn danger sm"
+                          disabled={isBusy}
+                          onClick={() => run(`cancel-${m.groupId}`, () => api.cancelDownload(m.groupId), "Download paused. Resume any time — partial data is kept.")}
+                        >
+                          Pause download
+                        </button>
+                      ) : (
+                        <button
+                          className="btn primary sm"
+                          disabled={isBusy}
+                          onClick={() => run(`resume-${m.groupId}`, () => api.resumeModel(m.groupId), "Resuming from where it stopped.")}
+                        >
+                          Resume download
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="small muted" style={{ margin: "10px 0 0" }}>
+                      {STREAM_WARNING[m.fit.tier]}
+                    </p>
+                  )}
+
+                  {m.fit.tier !== "great" && m.ready ? (
+                    <p className="tiny muted" style={{ margin: "6px 0 0" }} title={m.fit.detail}>
+                      Fit plan: {m.fit.headline} · suggested context {m.fit.recommendedContext.toLocaleString()} tokens
+                    </p>
+                  ) : null}
+
+                  <div className="row" style={{ gap: 8, flexWrap: "wrap", marginTop: 14 }}>
+                    {m.loaded ? (
+                      <button className="btn sm" disabled={isBusy} onClick={() => run("unload", async () => {
+                        const r = await api.unload();
+                        ctx.refresh();
+                        return r;
+                      }, "Model unloaded. Memory returned.")}>
+                        Unload
+                      </button>
+                    ) : m.ready ? (
+                      <button
+                        className="btn primary sm"
+                        disabled={isBusy}
+                        onClick={() => {
+                          ctx.toast("Loading into memory — this can take a moment…", "info");
+                          run(`load-${m.groupId}`, () => api.load(m.groupId), `${m.name} is ready to chat.`);
+                        }}
+                      >
+                        Load model
+                      </button>
+                    ) : m.active ? (
+                      <button
+                        className="btn sm"
+                        disabled={isBusy}
+                        onClick={() => run(`dl-${m.groupId}`, () => api.download(m.repoId ?? "", m.variant ?? ""), "Download started.")}
+                      >
+                        Continue download
+                      </button>
+                    ) : null}
+                    {m.ready && !m.loaded ? (
+                      <button className="btn ghost sm" onClick={() => ctx.openModel(m.groupId)}>
+                        Open in chat
+                      </button>
+                    ) : null}
+                    <button
+                      className="btn ghost sm"
+                      onClick={() => setExpanded((e) => ({ ...e, [m.groupId]: !e[m.groupId] }))}
+                    >
+                      {filesOpen ? "Hide files" : `Files (${m.files.length})`}
+                    </button>
+                    <button
+                      className="btn ghost sm danger"
+                      disabled={isBusy || m.loaded}
+                      title={m.loaded ? "Unload the model before deleting it" : "Delete this model from the MeowAI home"}
+                      onClick={() => {
+                        if (window.confirm(`Delete ${m.name}? Its ${m.files.length} file(s) and ${formatBytes(m.downloadedBytes)} of data will be removed from the MeowAI home.`)) {
+                          run(`del-${m.groupId}`, () => api.deleteModel(m.groupId), "Model deleted and ledger reconciled.");
+                        }
+                      }}
+                    >
+                      Delete
+                    </button>
+                  </div>
+
+                  {filesOpen ? (
+                    <div className="model-files">
+                      {m.files.map((f) => (
+                        <div className="f" key={f.id}>
+                          <div className="row between" style={{ gap: 8 }}>
+                            <span className="ellipsis mono small" title={f.filename}>
+                              {f.filename}
+                            </span>
+                            <span className={cx("dot-status", f.status)} title={f.status} />
+                          </div>
+                          <div className="tiny muted">
+                            {formatBytes(f.downloadedBytes)} / {formatBytes(f.size)} · {f.status}
+                            {f.error ? ` · ${f.error}` : ""}
+                          </div>
+                        </div>
+                      ))}
+                      <div className="tiny muted" style={{ marginTop: 8 }}>
+                        Group <span className="mono">{m.groupId}</span> · context {m.loadedContext ? m.loadedContext.toLocaleString() : m.fit.recommendedContext.toLocaleString()} tokens
+                      </div>
+                    </div>
+                  ) : null}
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* Curated presets */}
+      <section className="section">
+        <SectionTitle
+          title="Curated starting points"
+          sub="Uncensored and high-value GGUF releases that work well on local machines. Pick a quant inside each repo after MeowAI checks fit."
+        />
+        <div className="grid cards">
+          {presets.map((p) => (
+            <article key={p.id} className="preset-card">
+              <div className="row between" style={{ alignItems: "flex-start", gap: 8 }}>
+                <h3>{p.title}</h3>
+                {p.featured ? <span className="pill accent">Featured</span> : null}
+              </div>
+              <p>{p.blurb}</p>
+              <div className="row" style={{ gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+                {p.tags.map((t) => (
+                  <span className="pill" key={t}>
+                    {t}
+                  </span>
+                ))}
+              </div>
+              <div className="row between" style={{ marginTop: 14, gap: 8 }}>
+                <span className="tiny muted mono ellipsis" title={p.repoId}>
+                  {p.repoId}
+                </span>
+                <button
+                  className="btn primary sm"
+                  disabled={detailLoading === p.repoId}
+                  onClick={() => openRepo(p.repoId)}
+                >
+                  {detailLoading === p.repoId ? "Reading…" : "Choose a quant"}
+                </button>
+              </div>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      {/* Hugging Face search */}
+      <section className="section">
+        <SectionTitle
+          title="Hugging Face GGUF search"
+          sub="Search the public Hub for GGUF repos. Split-shard models are grouped automatically; mmproj files are hidden from the main list."
+        />
+        <form
+          className="filters"
+          onSubmit={(e) => {
+            e.preventDefault();
+            search();
+          }}
+        >
+          <div className="search-box grow">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            <input
+              className="input"
+              placeholder="e.g. Qwen4 uncensored GGUF, abliterated, DeepSeek, Kimi K3…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              aria-label="Search Hugging Face GGUF models"
+            />
+          </div>
+          <button className="btn primary" type="submit" disabled={searching}>
+            {searching ? "Searching…" : "Search Hub"}
+          </button>
+          <label className="check-row" style={{ cursor: "pointer", whiteSpace: "nowrap" }}>
+            <span className={cx("check-icon", uncensoredOnly ? "ok" : "")}>{uncensoredOnly ? "✓" : ""}</span>
+            <span className="small">Uncensored first</span>
+            <input
+              type="checkbox"
+              checked={uncensoredOnly}
+              onChange={(e) => setUncensoredOnly(e.target.checked)}
+              style={{ display: "none" }}
+            />
+          </label>
+        </form>
+
+        {results !== null ? (
+          results.length === 0 ? (
+            <Empty
+              title="Nothing matched"
+              hint={uncensoredOnly ? "Try turning off “Uncensored first”, or search a broader term like “Qwen3” or “GGUF”." : "Try a broader term, or open a repo by its full id like unsloth/Qwen3.5-4B-GGUF."}
+            />
+          ) : (
+            <div className="grid cards" style={{ marginTop: 14 }}>
+              {results.map((r) => (
+                <article key={r.id} className="repo-card">
+                  <div className="row between" style={{ alignItems: "flex-start", gap: 8 }}>
+                    <h4 className="ellipsis" title={r.id}>
+                      {r.id}
+                    </h4>
+                    <div className="row" style={{ gap: 5, flexShrink: 0 }}>
+                      {r.uncensored ? <span className="pill ok">uncensored</span> : null}
+                      {r.gated ? <span className="pill warn">gated</span> : null}
+                    </div>
+                  </div>
+                  <div className="meta">
+                    ↓ {r.downloads.toLocaleString()} downloads · ♥ {r.likes.toLocaleString()} · updated {timeAgo(r.lastModified ? Date.parse(r.lastModified) / 1000 : null)}
+                    {r.approxRepoBytes ? ` · ~${formatBytes(r.approxRepoBytes)}` : ""}
+                  </div>
+                  <div className="row" style={{ gap: 5, flexWrap: "wrap", margin: "8px 0 12px" }}>
+                    {r.pipelineTag ? <span className="pill">{r.pipelineTag}</span> : null}
+                    {(r.tags || []).slice(0, 4).map((t) => (
+                      <span className="pill" key={t}>
+                        {t}
+                      </span>
+                    ))}
+                  </div>
+                  <button
+                    className="btn primary sm"
+                    disabled={detailLoading === r.id}
+                    onClick={() => openRepo(r.id)}
+                  >
+                    {detailLoading === r.id ? "Reading files…" : "View quants"}
+                  </button>
+                </article>
+              ))}
+            </div>
+          )
+        ) : (
+          <p className="small muted" style={{ marginTop: 10 }}>
+            Tip: results are sorted by downloads. Every repo opens as a list of quants with your machine’s fit estimate before
+            anything is downloaded.
+          </p>
+        )}
+      </section>
+
+      {/* Repo / quant picker */}
+      {detail ? (
+        <Modal
+          title={detail.repoId}
+          onClose={() => setDetail(null)}
+          wide
+          footer={
+            <>
+              <button className="btn ghost" onClick={() => setDetail(null)}>
+                Close
+              </button>
+              {selectedVariant ? (
+                <ActionForVariant
+                  detail={detail}
+                  variant={selectedVariant}
+                  existing={findGroup(models, selectedVariant.groupId)}
+                  busy={busy}
+                  onDownload={() => {
+                    run(`hubdl-${selectedVariant.groupId}`, () => api.download(detail.repoId, selectedVariant.key), "Download started. You can close this window — progress stays visible in the library.");
+                    setDetail(null);
+                  }}
+                  onResume={(groupId) => run(`resume-${groupId}`, () => api.resumeModel(groupId), "Resuming download.")}
+                  onCancel={(groupId) => run(`cancel-${groupId}`, () => api.cancelDownload(groupId), "Download paused.")}
+                  onLoad={(groupId) => {
+                    setDetail(null);
+                    ctx.toast("Loading into memory — this can take a moment…", "info");
+                    run(`load-${groupId}`, () => api.load(groupId), "Model loaded.");
+                  }}
+                />
+              ) : null}
+            </>
+          }
+        >
+          <div className="small muted" style={{ marginBottom: 12 }}>
+            {detail.author ? `by ${detail.author} · ` : ""}↓ {detail.downloads.toLocaleString()} · ♥ {detail.likes.toLocaleString()}
+            {detail.license ? ` · ${detail.license}` : ""}
+            {detail.uncensored ? " · uncensored-friendly" : ""}
+            {detail.gated ? " · gated (needs HF_TOKEN on the daemon)" : ""}
+            <div style={{ marginTop: 4 }}>
+              Total repo size: {formatBytes(detail.totalRepoBytes)}. MeowAI only downloads the shard group you select, verifies SHA-256
+              where the Hub provides it, and stores it inside your MeowAI home.
+            </div>
+          </div>
+          {detail.variants.length === 0 ? (
+            <Empty title="No GGUF files found" hint="This repo may not contain GGUF models, or its files are still processing on the Hub. Try another repo." />
+          ) : (
+            <div style={{ display: "grid", gap: 8 }}>
+              {detail.variants.map((v) => {
+                const g = findGroup(models, v.groupId);
+                const active = v.key === selectedVariant?.key;
+                return (
+                  <button
+                    type="button"
+                    key={v.key}
+                    className={cx("variant", active && "selected")}
+                    onClick={() => setSelectedKey(v.key)}
+                    style={{ textAlign: "left", font: "inherit", color: "inherit", cursor: "pointer" }}
+                  >
+                    <div className="variant-head">
+                      <div className="row" style={{ gap: 7, flexWrap: "wrap" }}>
+                        <strong>{v.label}</strong>
+                        {v.quant ? <span className="pill">{v.quant}</span> : null}
+                        <span className="pill">{formatBytes(v.totalBytes)}</span>
+                        {v.files.length > 1 ? <span className="pill">{v.files.length} shards</span> : null}
+                        {g?.ready ? <StatusPill kind="accent">In library</StatusPill> : g?.active ? <StatusPill kind="warn">Downloaded partially</StatusPill> : null}
+                      </div>
+                      <FitPill fit={v.fit} />
+                    </div>
+                    <div className="fit-row">
+                      <span>{v.fit.headline}</span>
+                      <span className="muted tiny" style={{ textAlign: "right" }}>
+                        {v.fit.detail}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {selectedVariant ? (
+            <div className="small muted" style={{ marginTop: 12 }}>
+              Estimated fit uses free memory right now, a safe reserve, and KV-cache needs for context. These are estimates — the
+              runtime reports the real context after load.
+            </div>
+          ) : null}
+        </Modal>
+      ) : null}
+
+      {detailLoading && !detail ? (
+        <div className="toast-wrap">
+          <div className="toast info">Reading repository file list from Hugging Face…</div>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+function ActionForVariant({
+  detail,
+  variant,
+  existing,
+  busy,
+  onDownload,
+  onResume,
+  onCancel,
+  onLoad,
+}: {
+  detail: HubModelDetail;
+  variant: HubVariant;
+  existing?: ModelGroupView;
+  busy: string | null;
+  onDownload: () => void;
+  onResume: (groupId: string) => void;
+  onCancel: (groupId: string) => void;
+  onLoad: (groupId: string) => void;
+}) {
+  const disabled = busy !== null;
+  if (existing?.ready) {
+    return (
+      <>
+        {existing.loaded ? (
+          <span className="pill ok">Currently loaded</span>
+        ) : (
+          <button className="btn primary" disabled={disabled} onClick={() => onLoad(existing.groupId)}>
+            Load {detail.repoId.split("/")[1] ?? "model"}
+          </button>
+        )}
+      </>
+    );
+  }
+  if (existing?.active) {
+    const downloading = existing.status === "downloading" || existing.status === "verifying";
+    return (
+      <>
+        <span className="small muted">
+          {Math.floor(existing.progress * 100)}% · {formatBytes(existing.downloadedBytes)} / {formatBytes(existing.totalBytes)}
+        </span>
+        {downloading ? (
+          <button className="btn danger" disabled={disabled} onClick={() => onCancel(existing.groupId)}>
+            Pause download
+          </button>
+        ) : (
+          <button className="btn primary" disabled={disabled} onClick={() => onResume(existing.groupId)}>
+            Resume download
+          </button>
+        )}
+      </>
+    );
+  }
+  return (
+    <button className="btn primary" disabled={disabled} onClick={onDownload}>
+      Download {formatBytes(variant.totalBytes)} ({variant.files.length} file{variant.files.length === 1 ? "" : "s"})
+    </button>
+  );
+}

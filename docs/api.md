@@ -1,0 +1,85 @@
+# HTTP API
+
+Default base: `http://127.0.0.1:8787`. All `/api/*` and `/v1/*` requests need
+`Authorization: Bearer <key>` or `x-api-key: <key>`. `/health` and
+`/api/bootstrap` are unauthenticated; bootstrap is loopback-only.
+
+## Public
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/health` | `status`, `version`, `home`, `llamaServer`, `llamaVersion`, `loaded`, `name`, `uptimeSeconds` |
+| GET | `/api/bootstrap` | loopback only: `apiKey`, `baseUrl`, `openaiBaseUrl`, `home`, `version` |
+
+## Admin
+
+| Method | Path | Scope | Body / result |
+| --- | --- | --- | --- |
+| GET | `/api/overview` | any | hardware, ledger stats, loaded model, active downloads |
+| GET | `/api/hardware` | any | live hardware snapshot |
+| GET | `/api/models` | any | `{models: ModelGroupView[]}` |
+| POST | `/api/models/load` | admin | `{groupId, contextSize?}` → `{loaded}` |
+| POST | `/api/models/unload` | admin | `{loaded: null}` |
+| POST | `/api/models/resume` | models:download | `{groupId?}` → `{started: string[]}` |
+| POST | `/api/models/delete` | admin | `{groupId}` → `{removed: true}` |
+| GET | `/api/hub/presets` | models:read | curated repos (`HubPreset[]`) |
+| GET | `/api/hub/search?q=&limit=&uncensoredOnly=` | models:read | `{items, query}` |
+| GET | `/api/hub/model?repoId=&refresh=` | models:read | quant variants with per-machine `fit` |
+| POST | `/api/hub/download` | models:download | `{repoId, variantKey}` → `{groupId, started}` |
+| POST | `/api/hub/cancel` | models:download | `{groupId}` → `{cancelled}` (partial data kept) |
+| GET | `/api/inventory` | any | artifacts, stats, orphan partials, incomplete groups |
+| GET | `/api/doctor` | any | checks, reconcile summary, stats |
+| POST | `/api/repair` | models:download | reconcile, drop orphan partials, resume all |
+| GET | `/api/keys` | admin | `{keys, availableScopes}` |
+| POST | `/api/keys` | admin | `{name, scopes[]}` → `{key, record, notice}` (key shown once) |
+| DELETE | `/api/keys/{id}` | admin | `{revoked}` |
+| GET | `/api/extensions` | extensions | `{extensions}` |
+| POST | `/api/extensions` | extensions | `{kind, name, description?, config?, enabled?, source?, version?}` → `{extension}` |
+| PATCH | `/api/extensions/{id}` | extensions | `{enabled}` → `{extension}` |
+| DELETE | `/api/extensions/{id}` | extensions | `{removed}` |
+| GET | `/api/settings` | admin | daemon configuration summary |
+
+## OpenAI-compatible
+
+| Method | Path | Scope | Notes |
+| --- | --- | --- | --- |
+| GET | `/v1/models` | models:read | ready models as OpenAI model objects |
+| GET | `/v1/models/{id}` | models:read | one ready model |
+| POST | `/v1/chat/completions` | chat | `stream: true` yields SSE pass-through |
+| POST | `/v1/completions` | chat | legacy completions |
+| POST | `/v1/embeddings` | chat | proxied when the model supports embeddings |
+| POST | `/v1/responses` | chat | proxied for compatible models |
+
+`model` accepts a group id (`mdl_…`), repo id (`unsloth/Qwen3.5-0.8B-GGUF`),
+filename, variant label, `auto`, or any value when exactly one model is ready.
+The proxy loads the model on demand; swapping models unloads the previous one.
+
+### Example
+
+```bash
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer $MEOWAI_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"auto","stream":true,
+       "messages":[{"role":"user","content":"Say hi in five words."}]}'
+```
+
+## Errors
+
+Admin/API errors use `{"error":{"code":<http status>,"message":"…","type":"…"}}`.
+The OpenAI gateway mirrors OpenAI's error envelope.
+
+## Environment
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MEOWAI_HOME` | `~/.meowai` (`./.meowai` dev) | single root folder |
+| `MEOWAI_BIND` | `127.0.0.1:8787` | daemon bind address |
+| `MEOWAI_LLAMA_SERVER` | auto | explicit llama-server path |
+| `MEOWAI_WEB_DIR` | built-in finder | override UI `dist/` |
+| `MEOWAI_HF_ENDPOINT` | `https://huggingface.co` | Hugging Face mirror |
+| `HF_TOKEN` | — | read token for gated repos |
+| `MEOWAI_IDLE_UNLOAD_SECS` | `900` | auto-unload idle model (`0` off) |
+| `MEOWAI_RESERVE_RAM_MIB` | `2048` | memory kept free for the OS/apps |
+| `MEOWAI_STARTUP_TIMEOUT_SECS` | `300` | model load timeout |
+| `MEOWAI_LOCAL_BOOTSTRAP` | `1` | allow loopback bootstrap key |

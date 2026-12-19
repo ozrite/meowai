@@ -1,0 +1,618 @@
+#!/usr/bin/env bash
+# MeowAI — one simple command to run local open-source models.
+#
+# Everything MeowAI owns lives in ONE accountable folder (MEOWAI_HOME):
+#   db/        SQLite ledger (artifacts, API keys, extensions)
+#   models/    verified GGUF models (split shards in their repo folder)
+#   downloads/ resumable partial downloads
+#   bin/       managed runtime binaries (llama-server, meowd, web UI, meowai)
+#   logs/      daemon and llama-server logs
+#   cache/     safe-to-delete cache
+#   run/       pid files and the local desktop API key
+#
+# Usage: meowai [command] [--help]
+set -euo pipefail
+
+MEOWAI_VERSION="0.1.0"
+
+# ---- Locate the repo/install root and the single data home ----------------
+_src="${BASH_SOURCE[0]}"
+while [ -L "$_src" ]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  case "$_src" in /*) ;; *) _src="$_dir/$_src" ;; esac
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+[ -f "$ROOT/Cargo.toml" ] || ROOT=""
+
+if [ -n "${MEOWAI_HOME:-}" ]; then
+  HOME_DIR="$MEOWAI_HOME"
+elif [ -n "$ROOT" ] && [ -d "$ROOT/.meowai" ] && [ -x "$ROOT/target/debug/meowd" ] && [ ! -x "$ROOT/target/release/meowd" ]; then
+  HOME_DIR="$ROOT/.meowai"          # development checkout default
+elif [ -n "${HOME:-}" ]; then
+  HOME_DIR="$HOME/.meowai"          # release default
+else
+  HOME_DIR="$PWD/.meowai"
+fi
+mkdir -p "$HOME_DIR"
+
+BIND="${MEOWAI_BIND:-127.0.0.1:8787}"
+if [ -n "${MEOWAI_URL:-}" ]; then BASE="$MEOWAI_URL"; else BASE="http://$BIND"; fi
+
+# ---- Pretty output ---------------------------------------------------------
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  B=$'\033[1m'; DIM=$'\033[2m'; R=$'\033[0m'; C=$'\033[36m'; G=$'\033[32m'; Y=$'\033[33m'; RED=$'\033[31m'
+else
+  B=""; DIM=""; R=""; C=""; G=""; Y=""; RED=""
+fi
+say() { printf '%s\n' "$*"; }
+ok()  { printf '%s✓%s %s\n' "$G" "$R" "$*"; }
+warn(){ printf '%s!%s %s\n' "$Y" "$R" "$*" >&2; }
+err() { printf '%s✗%s %s\n' "$RED" "$R" "$*" >&2; }
+head1() { printf '\n%s%s%s\n' "$B" "$*" "$R"; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Small JSON reader: jget '<python expr using d>' from stdin.
+jget() {
+  if have python3; then
+    python3 -c 'import sys,json
+try:
+    d=json.load(sys.stdin)
+except Exception as e:
+    sys.stderr.write("invalid JSON: %s\n"%e); sys.exit(1)
+try:
+    v=eval(sys.argv[1])
+except Exception:
+    v=""
+if isinstance(v,(dict,list)): print(json.dumps(v))
+elif v is None: print("")
+else: print(v)' "$1"
+  elif have node; then
+    node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{try{const d=JSON.parse(s);const v=eval(process.argv[1]);console.log(v==null?"":typeof v==="object"?JSON.stringify(v):String(v))}catch(e){process.exit(1)}})' "$1"
+  else
+    return 0
+  fi
+}
+
+# Find meowd: home/bin/meowd, repo target build, then PATH.
+find_meowd() {
+  for c in "$HOME_DIR/bin/meowd" "$ROOT/target/release/meowd" "$ROOT/target/debug/meowd" "$(command -v meowd 2>/dev/null || true)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then printf '%s\n' "$c"; return 0; fi
+  done
+  return 1
+}
+
+running() { curl -fsS --max-time 2 "$BASE/health" >/dev/null 2>&1; }
+
+api_key() {
+  if [ -f "$HOME_DIR/run/local-api-key" ]; then tr -d '\r\n' < "$HOME_DIR/run/local-api-key"; return 0; fi
+  # Ask the loopback-only bootstrap endpoint if we have not created a key yet.
+  curl -fsS --max-time 3 "$BASE/api/bootstrap" 2>/dev/null | jget 'd.get("apiKey","")'
+}
+
+# api METHOD PATH [JSON_BODY] -> prints response body; non-zero on HTTP error.
+api() {
+  local method="$1" path="$2" body="${3:-}" key out status
+  key="$(api_key || true)"
+  if [ -n "$body" ]; then
+    out="$(curl -sS --max-time 120 -X "$method" "$BASE$path" \
+      -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d "$body" -w $'\n%{http_code}')"
+  else
+    out="$(curl -sS --max-time 120 -X "$method" "$BASE$path" -H "Authorization: Bearer $key" -w $'\n%{http_code}')"
+  fi
+  status="${out##*$'\n'}"
+  out="${out%$'\n'*}"
+  if [ "$status" -ge 400 ] 2>/dev/null; then
+    err "$(printf '%s' "$out" | jget 'd.get("error",{}).get("message") or d.get("message") or d' 2>/dev/null || printf '%s' "$out")"
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+api_long() { # longer timeout for downloads / model load
+  local method="$1" path="$2" body="${3:-}" key out status
+  key="$(api_key || true)"
+  if [ -n "$body" ]; then
+    out="$(curl -sS --max-time 900 -X "$method" "$BASE$path" \
+      -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d "$body" -w $'\n%{http_code}')"
+  else
+    out="$(curl -sS --max-time 900 -X "$method" "$BASE$path" -H "Authorization: Bearer $key" -w $'\n%{http_code}')"
+  fi
+  status="${out##*$'\n'}"
+  out="${out%$'\n'*}"
+  if [ "$status" -ge 400 ] 2>/dev/null; then
+    err "$(printf '%s' "$out" | jget 'd.get("error",{}).get("message") or d.get("message") or d' 2>/dev/null || printf '%s' "$out")"
+    return 1
+  fi
+  printf '%s' "$out"
+}
+
+require_running() {
+  if ! running; then
+    err "MeowAI daemon is not running at $BASE"
+    say "  Start it with: ${B}meowai start${R}"
+    exit 1
+  fi
+}
+
+# ---- Commands --------------------------------------------------------------
+cmd_help() {
+  cat <<EOF
+${B}MeowAI${R} ${DIM}v$MEOWAI_VERSION · local open-source AI, one folder, one command${R}
+
+Usage: ${B}meowai <command>${R} [options]
+
+  ${B}Getting started${R}
+    setup                Install everything MeowAI needs (runtime, build, home folder)
+    start [--fg]         Start the local daemon in the background (or foreground)
+    stop                 Stop the daemon cleanly (unloads the model)
+    restart              Stop, then start
+    status               Show daemon, hardware, model and storage status
+    open                 Open the UI in your browser (or print the URL with --print)
+    update               Update MeowAI from its git checkout and rebuild
+
+  ${B}Models${R}
+    presets              Show curated starting points (Qwen4 uncensored, DeepSeek, Kimi…)
+    search <query>       Search Hugging Face for GGUF models
+    install <repo> [variant]
+                         Download a GGUF repo from Hugging Face. Without a variant,
+                         MeowAI picks the best one that fits this machine.
+    models               List downloaded / in-progress models
+    load <model>         Load a model into memory (id, repo name, or keyword)
+    unload               Unload the current model and free memory
+    resume [model]       Resume interrupted downloads (all, or one model)
+    remove <model>       Delete a model and its partial downloads from disk
+
+  ${B}Chat & API${R}
+    ask <prompt>         One-shot chat with the loaded model
+    keys                 Manage OpenAI-compatible API keys
+    endpoints            Print the API base URL and a ready-to-copy example
+
+  ${B}Health & storage${R}
+    doctor               Run integrity checks on the single MeowAI folder
+    repair               Reconcile the ledger, clean orphans, resume downloads
+    backup <zip>         Archive the whole MeowAI folder (excluding models)
+    home                 Print the single MeowAI folder path
+    uninstall [--purge]  Remove MeowAI (add --purge to delete models and all data)
+
+  ${B}Global options${R} (environment)
+    MEOWAI_HOME          Single data folder. Default: ~/.meowai (dev: .meowai)
+    MEOWAI_BIND          Address to bind. Default: 127.0.0.1:8787
+    MEOWAI_LLAMA_SERVER  Explicit path to llama-server
+
+Examples
+  meowai setup && meowai start && meowai open
+  meowai install AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF
+  meowai ask "Explain KV cache in one paragraph"
+EOF
+}
+
+find_llama() {
+  local exe="llama-server"; [ "${OS:-$(uname -s)}" = "MINGW" ] && exe="llama-server.exe"
+  for c in "${MEOWAI_LLAMA_SERVER:-}" "$HOME_DIR/bin/llama/$exe" "$HOME_DIR/bin/$exe" "$(command -v "$exe" 2>/dev/null || true)"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then printf '%s\n' "$c"; return 0; fi
+  done
+  return 1
+}
+
+cmd_setup() {
+  head1 "Setting up MeowAI"
+  say "Home folder: ${C}$HOME_DIR${R}"
+
+  # 1. Runtime
+  if find_llama >/dev/null; then
+    ok "llama.cpp runtime present: $(find_llama)"
+  else
+    if [ -x "$ROOT/scripts/bootstrap-llama.sh" ]; then
+      say "Installing llama.cpp runtime into $HOME_DIR/bin/llama …"
+      MEOWAI_HOME="$HOME_DIR" "$ROOT/scripts/bootstrap-llama.sh"
+    elif [ -x "$SCRIPT_DIR/bootstrap-llama.sh" ]; then
+      MEOWAI_HOME="$HOME_DIR" "$SCRIPT_DIR/bootstrap-llama.sh"
+    else
+      warn "bootstrap-llama.sh not found; install llama-server into $HOME_DIR/bin/llama manually."
+    fi
+  fi
+
+  # 2. Daemon binary
+  local daemon
+  if daemon="$(find_meowd)"; then
+    ok "Daemon binary present: $daemon"
+  elif [ -n "$ROOT" ] && have cargo; then
+    say "Building meowd (release)…"
+    (cd "$ROOT" && cargo build --release -p meowd)
+    ok "Built $ROOT/target/release/meowd"
+  else
+    warn "meowd binary not found. Run from the repo with Rust installed, or install meowd on PATH."
+  fi
+
+  # 3. Web UI
+  if [ -f "$ROOT/apps/web/dist/index.html" ]; then
+    ok "Web UI built: $ROOT/apps/web/dist"
+  elif [ -n "$ROOT" ] && have npm; then
+    say "Building the web UI…"
+    (cd "$ROOT" && npm install --silent && npm run build --silent)
+    ok "Web UI built"
+  else
+    warn "Web UI not built. In the repo run: npm install && npm run build"
+  fi
+
+  # 4. Folders + ledger
+  mkdir -p "$HOME_DIR"/{db,models,downloads,bin,logs,cache,run}
+  if running; then
+    ok "Daemon already running at $BASE"
+  elif daemon="$(find_meowd)"; then
+    ( cd "$HOME_DIR" && MEOWAI_HOME="$HOME_DIR" MEOWAI_BIND="$BIND" "$daemon" doctor >/dev/null 2>&1 || true )
+    ok "Home folder initialized: $HOME_DIR"
+  fi
+  say ""
+  ok "Setup complete. Next: ${B}meowai start${R} then ${B}meowai open${R} (or ${B}meowai install <repo>${R})."
+}
+
+cmd_start() {
+  local fg=0; [ "${1:-}" = "--fg" ] && fg=1
+  if running; then ok "MeowAI is already running at $BASE"; return 0; fi
+  local daemon
+  if ! daemon="$(find_meowd)"; then
+    err "meowd binary not found. Run: meowai setup"
+    exit 1
+  fi
+  mkdir -p "$HOME_DIR"/{db,models,downloads,bin,logs,cache,run}
+  if [ "$fg" = "1" ]; then
+    export MEOWAI_HOME="$HOME_DIR" MEOWAI_BIND="$BIND"
+    exec "$daemon" serve
+  fi
+  ( cd "$HOME_DIR" && MEOWAI_HOME="$HOME_DIR" MEOWAI_BIND="$BIND" RUST_LOG="${RUST_LOG:-info}" \
+      nohup "$daemon" serve >> "$HOME_DIR/logs/meowd.log" 2>&1 & echo $! > "$HOME_DIR/run/meowd.pid" )
+  local i=0
+  while [ "$i" -lt 60 ]; do
+    if running; then
+      ok "MeowAI is running at ${C}$BASE${R}  (pid $(cat "$HOME_DIR/run/meowd.pid" 2>/dev/null || echo '?'), home $HOME_DIR)"
+      return 0
+    fi
+    sleep 0.25; i=$((i+1))
+  done
+  err "Daemon did not become ready. See $HOME_DIR/logs/meowd.log"
+  tail -n 20 "$HOME_DIR/logs/meowd.log" 2>/dev/null || true
+  exit 1
+}
+
+cmd_stop() {
+  local pid="" cmd=""
+  if [ -f "$HOME_DIR/run/meowd.pid" ]; then
+    pid="$(cat "$HOME_DIR/run/meowd.pid" 2>/dev/null || true)"
+    if [ -n "$pid" ]; then
+      cmd="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+      case "$cmd" in *meowd*) ;; *) pid="" ;; esac
+    fi
+  fi
+  if [ -z "$pid" ] && running; then
+    # Daemon started outside this pid file (e.g. `cargo run -- serve`).
+    # Locate whoever owns the listening port and only accept a meowd process.
+    local cand
+    for cand in $(lsof -tiTCP:"${BIND##*:}" -sTCP:LISTEN 2>/dev/null || true); do
+      cmd="$(ps -o command= -p "$cand" 2>/dev/null || true)"
+      case "$cmd" in *meowd*) pid="$cand"; break ;; esac
+    done
+  fi
+  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    ok "MeowAI is not running"
+    rm -f "$HOME_DIR/run/meowd.pid"
+    return 0
+  fi
+  kill -TERM "$pid" 2>/dev/null || true
+  local i=0
+  while [ "$i" -lt 80 ] && kill -0 "$pid" 2>/dev/null; do sleep 0.25; i=$((i+1)); done
+  if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+  rm -f "$HOME_DIR/run/meowd.pid"
+  ok "MeowAI stopped (model unloaded)"
+}
+
+cmd_status() {
+  if ! running; then
+    warn "MeowAI daemon is not running at $BASE"
+    say "  Start it with: meowai start"
+    return 1
+  fi
+  local o; o="$(api GET /api/overview)"
+  printf '%s' "$o" | jget 'd' >/dev/null
+  say "${B}MeowAI ${DIM}v$(printf '%s' "$o" | jget 'd.get("version")')${R}  ${DIM}$(printf '%s' "$o" | jget 'd.get("home")')${R}"
+  printf '%s' "$o" | python3 -c 'import sys,json
+d=json.load(sys.stdin); h=d.get("hardware",{}); s=d.get("stats",{}); l=d.get("loaded")
+gib=lambda b: "%.1f GiB"%(b/1024**3)
+print("  Hardware  %s · %s cores · %s RAM (%s available) · %s disk free"%(h.get("cpuName"),h.get("logicalCores"),gib(h.get("totalRamBytes",0)),gib(h.get("availableRamBytes",0)),gib(h.get("diskFreeBytes",0))))
+print("  Models    %d ready · %d in progress · %s on disk · %s partial"%(s.get("ready",0),s.get("downloading",0),gib(s.get("modelBytes",0)),gib(s.get("partialBytes",0))))
+print("  Loaded    %s"%(("%s (ctx %d, %s)"%(l.get("displayName"),l.get("contextSize",0),l.get("fitLabel")) if l else "none")))
+print("  API       %s"%d.get("openaiBaseUrl"))' 2>/dev/null || printf '%s\n' "$o"
+}
+
+cmd_models() {
+  require_running
+  local o; o="$(api GET /api/models)"
+  printf '%s' "$o" | python3 -c 'import sys,json
+d=json.load(sys.stdin); ms=d.get("models",[])
+gib=lambda b: "%.2f GiB"%(b/1024**3)
+if not ms:
+    print("No models yet. Try: meowai presets   or   meowai install <repo>"); sys.exit(0)
+print("%-10s %-34s %-8s %-10s %s"%("STATUS","MODEL","QUANT","SIZE","ID"))
+for m in ms:
+    st="loaded" if m.get("loaded") else ("ready" if m.get("ready") else m.get("status"))
+    pct="" if m.get("ready") else " %d%%"%(m.get("progress",0)*100)
+    print("%-10s %-34s %-8s %-10s %s%s"%(st,(m.get("name") or "")[:34],m.get("quant") or "-",gib(m.get("totalBytes",0)),m.get("groupId"),pct))'
+}
+
+cmd_presets() {
+  if running; then
+    api GET /api/hub/presets | python3 -c 'import sys,json
+for p in json.load(sys.stdin):
+    print("  %s%-34s%s %s\n    %s\n    install: meowai install %s"%(u(p.get("title")),"\033[0m",p.get("blurb",""),p.get("repoId"),p.get("repoId")))' 2>/dev/null || api GET /api/hub/presets
+  else
+    local daemon; daemon="$(find_meowd)" || { err "meowd not found"; exit 1; }
+    "$daemon" presets
+  fi
+}
+
+cmd_search() {
+  require_running
+  local q="${*:-}"; [ -n "$q" ] || { err "usage: meowai search <query>"; exit 1; }
+  api GET "/api/hub/search?q=$(printf '%s' "$q" | sed 's/ /%20/g')&limit=15" | python3 -c 'import sys,json
+d=json.load(sys.stdin); items=d.get("items",[])
+if not items: print("No results for %r"%d.get("query"))
+for r in items:
+    print("  %-60s  %9d downloads %s"%(r.get("id"),r.get("downloads",0),"· uncensored" if r.get("uncensored") else ""))'
+}
+
+# Pick a sensible variant for this machine when the user does not name one.
+pick_variant() { # stdin: HubModelDetail JSON
+  python3 -c 'import sys,json
+d=json.load(sys.stdin); vs=d.get("variants",[])
+if not vs: sys.exit(3)
+rank={"great":0,"good":1,"offload":2,"too_big":3}
+good=[v for v in vs if v.get("fit",{}).get("tier") in ("great","good")]
+pool=good or [v for v in vs if v.get("fit",{}).get("tier")=="offload"] or vs
+pool.sort(key=lambda v:(v.get("totalBytes",0), v.get("key","")))
+print(pool[0]["key"])'
+}
+
+cmd_install() {
+  require_running
+  local repo="${1:-}"; [ -n "$repo" ] || { err "usage: meowai install <owner/repo> [variant-key]"; exit 1; }
+  local variant="${2:-}" detail
+  detail="$(api_long GET "/api/hub/model?repoId=$(printf '%s' "$repo" | sed 's#/#%2F#g')")" || exit 1
+  if [ -z "$variant" ]; then
+    variant="$(printf '%s' "$detail" | pick_variant)" || { err "No GGUF variants found in $repo"; exit 1; }
+    say "Machine fit picked: ${B}$variant${R}"
+    printf '%s' "$detail" | python3 -c 'import sys,json
+d=json.load(sys.stdin); k=sys.argv[1]
+for v in d.get("variants",[]):
+    if v.get("key")==k:
+        f=v.get("fit",{}); print("  %s — %s (%s)"%(v.get("label"),f.get("headline") or f.get("label"),f.get("detail","")))' "$variant"
+  fi
+  local res gid
+  res="$(api_long POST /api/hub/download "{\"repoId\":\"$repo\",\"variantKey\":\"$variant\"}")" || exit 1
+  gid="$(printf '%s' "$res" | jget 'd.get("groupId","")')"
+  say "Downloading ${B}$variant${R} from $repo → group $gid"
+  say "${DIM}Files land in $HOME_DIR/models after SHA-256 verification; partials are resumable in $HOME_DIR/downloads.${R}"
+  local last="" line
+  while :; do
+    line="$(api GET /api/models | python3 -c 'import sys,json
+d=json.load(sys.stdin)
+for m in d.get("models",[]):
+    if m.get("groupId")==sys.argv[1]:
+        print("%s|%d|%d|%d"%(m.get("status"),m.get("progress",0)*100,m.get("downloadedBytes",0),m.get("totalBytes",0)))' "$gid" 2>/dev/null || true)"
+    [ -n "$line" ] || { err "Model group $gid disappeared from the ledger"; exit 1; }
+    local st pct dl tot; IFS='|' read -r st pct dl tot <<< "$line"
+    if [ "$line" != "$last" ]; then
+      printf '\r  %-11s %3d%%  %s / %s   ' "$st" "$pct" "$(human "$dl")" "$(human "$tot")"
+      last="$line"
+    fi
+    case "$st" in
+      ready) printf '\n'; ok "Installed $variant (group $gid)"; say "  Run it: ${B}meowai load $gid${R}   then   ${B}meowai ask \"hello\"${R}"; return 0 ;;
+      failed|missing) printf '\n'; err "Download $st. Try: meowai resume $gid"; return 1 ;;
+    esac
+    sleep 1
+  done
+}
+
+human() { awk -v b="${1:-0}" 'BEGIN{ split("B KB MB GB TB",u," "); i=1; while (b>=1024 && i<5){b/=1024;i++} if(i==1) printf "%d %s",b,u[i]; else printf "%.2f %s",b,u[i] }'; }
+
+cmd_load() {
+  require_running
+  local q="${1:-}"; [ -n "$q" ] || { err "usage: meowai load <model id | repo name | keyword>"; exit 1; }
+  local res
+  res="$(api_long POST /api/models/load "{\"groupId\":\"$q\"}")" || exit 1
+  printf '%s' "$res" | python3 -c 'import sys,json
+l=json.load(sys.stdin).get("loaded",{}); print("Loaded %s (ctx %d tokens, %s) on port %s"%(l.get("displayName"),l.get("contextSize",0),l.get("fitLabel"),l.get("port")))'
+}
+
+cmd_unload() {
+  require_running
+  api POST /api/models/unload '{}' >/dev/null && ok "Model unloaded; memory freed"
+}
+
+cmd_resume() {
+  require_running
+  local q="${1:-}" res
+  if [ -n "$q" ]; then res="$(api_long POST /api/models/resume "{\"groupId\":\"$q\"}")"; else res="$(api_long POST /api/models/resume '{}')"; fi || exit 1
+  printf '%s' "$res" | python3 -c 'import sys,json
+s=json.load(sys.stdin).get("started",[]); print("Resumed: %s"%(", ".join(s) if s else "nothing to resume"))'
+}
+
+cmd_remove() {
+  require_running
+  local q="${1:-}"; [ -n "$q" ] || { err "usage: meowai remove <model id>"; exit 1; }
+  api_long POST /api/models/delete "{\"groupId\":\"$q\"}" >/dev/null && ok "Removed $q and its files from $HOME_DIR"
+}
+
+cmd_ask() {
+  require_running
+  local prompt="" max="${MEOWAI_ASK_MAX_TOKENS:-512}" temp="${MEOWAI_ASK_TEMP:-0.6}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --max|-n) max="${2:-512}"; shift 2 ;;
+      --temp|-T) temp="${2:-0.6}"; shift 2 ;;
+      -h|--help) echo "usage: meowai ask [-n|--max N] [-T|--temp F] <prompt>"; return 0 ;;
+      *) break ;;
+    esac
+  done
+  prompt="$*"
+  [ -n "$prompt" ] || { err "usage: meowai ask [-n|--max N] [-T|--temp F] <prompt>"; exit 1; }
+  local key payload
+  key="$(api_key || true)"
+  payload="$(PROMPT="$prompt" MAX="$max" TEMP="$temp" python3 -c 'import os,json; print(json.dumps({"model":"auto","messages":[{"role":"user","content":os.environ["PROMPT"]}],"stream":True,"max_tokens":int(os.environ["MAX"]),"temperature":float(os.environ["TEMP"])}))')"
+  curl -sS -N --max-time 900 -X POST "$BASE/v1/chat/completions" \
+    -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d "$payload" |
+  python3 -c 'import sys,json
+color = sys.stdout.isatty()
+dim, rst = ("\x1b[2m", "\x1b[0m") if color else ("", "")
+reasoning_open = False
+for raw in sys.stdin:
+    raw=raw.strip()
+    if not raw.startswith("data:"): continue
+    p=raw[5:].strip()
+    if p=="[DONE]": break
+    try: j=json.loads(p)
+    except Exception: continue
+    if "error" in j:
+        sys.stderr.write("error: %s\n"%(j["error"].get("message") if isinstance(j["error"],dict) else j["error"])); sys.exit(1)
+    ch=(j.get("choices") or [{}])[0]
+    d=ch.get("delta") or {}
+    r=d.get("reasoning_content") or d.get("reasoning") or ""
+    if r and color:
+        if not reasoning_open:
+            sys.stdout.write(dim); reasoning_open=True
+        sys.stdout.write(r); sys.stdout.flush()
+    t=d.get("content") or ""
+    if t:
+        if reasoning_open:
+            sys.stdout.write(rst); reasoning_open=False
+        sys.stdout.write(t); sys.stdout.flush()
+if reasoning_open: sys.stdout.write(rst)
+print()' || exit 1
+}
+
+cmd_keys() {
+  local sub="${1:-list}"
+  case "$sub" in
+    list|"")
+      if running; then api GET /api/keys | python3 -c 'import sys,json
+d=json.load(sys.stdin)
+for k in d.get("keys",[]):
+    print("  %-28s %-14s %-12s %s"%(k.get("name"),k.get("prefix"),"revoked" if k.get("revoked") else "active",",".join(k.get("scopes",[]))))'
+      else "$(find_meowd || true)" key list; fi ;;
+    create)
+      require_running
+      local name="${2:-client}"; shift 2 2>/dev/null || shift $#
+      local scopes="${*:-chat models:read}"
+      local body; body="$(NAME="$name" SCOPES="$scopes" python3 -c 'import os,json; print(json.dumps({"name":os.environ["NAME"],"scopes":os.environ["SCOPES"].split()}))')"
+      api POST /api/keys "$body" | python3 -c 'import sys,json
+d=json.load(sys.stdin); print(d.get("key")); sys.stderr.write((d.get("notice") or "")+"\n")' ;;
+    revoke)
+      require_running; local id="${2:-}"; [ -n "$id" ] || { err "usage: meowai keys revoke <id>"; exit 1; }
+      api DELETE "/api/keys/$id" >/dev/null && ok "Key revoked" ;;
+    local)
+      "$(find_meowd)" key local ;;
+    *) err "usage: meowai keys [list | create <name> [scopes…] | revoke <id> | local]"; exit 1 ;;
+  esac
+}
+
+cmd_endpoints() {
+  require_running
+  local key; key="$(api_key || true)"
+  say "OpenAI-compatible base URL: ${C}$BASE/v1${R}"
+  say "API key (desktop):           $key"
+  say ""
+  say "Chat Completions:"
+  say "  curl $BASE/v1/chat/completions -H 'Authorization: Bearer $key' -H 'Content-Type: application/json' \\"
+  say "    -d '{\"model\":\"auto\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}'"
+  say ""
+  say "In any OpenAI SDK: base_url=\"$BASE/v1\", api_key=\"$key\""
+}
+
+cmd_doctor() {
+  require_running
+  api GET /api/doctor | python3 -c 'import sys,json
+d=json.load(sys.stdin)
+print("MeowAI doctor — %s"%d.get("home"))
+for c in d.get("checks",[]):
+    m={"pass":"\033[32m✓\033[0m","warn":"\033[33m!\033[0m","fail":"\033[31m✗\033[0m"}.get(c.get("status"),"?")
+    print("  %s %-28s %s"%(m,c.get("name"),c.get("detail")))
+sys.exit(0 if d.get("ok") else 1)'
+}
+
+cmd_repair() {
+  require_running
+  api_long POST /api/repair '{}' | python3 -m json.tool 2>/dev/null || true
+  ok "Repair pass finished (ledger reconciled, orphans cleaned, resumable downloads restarted)"
+}
+
+cmd_open() {
+  local url="$BASE"
+  if [ "${1:-}" = "--print" ]; then echo "$url"; return 0; fi
+  if ! running; then warn "Daemon is not running; run 'meowai start' first. URL: $url"; return 1; fi
+  ok "Opening $url"
+  if [ "$(uname -s)" = "Darwin" ]; then open "$url"
+  elif have xdg-open; then xdg-open "$url" >/dev/null 2>&1 &
+  else say "Open $url in your browser"; fi
+}
+
+cmd_backup() {
+  local dest="${1:-$PWD/meowai-backup-$(date +%Y%m%d-%H%M%S).tar.gz}"
+  if running; then warn "Daemon is running; run 'meowai stop' first for a consistent backup."; fi
+  tar -czf "$dest" -C "$(dirname "$HOME_DIR")" --exclude 'models' --exclude 'downloads' --exclude 'bin/llama' --exclude 'logs' "$(basename "$HOME_DIR")" 2>/dev/null || \
+    tar -czf "$dest" -C "$HOME_DIR" --exclude 'models' --exclude 'downloads' --exclude 'bin/llama' --exclude 'logs' .
+  ok "Backup written: $dest"
+}
+
+cmd_update() {
+  [ -n "$ROOT" ] || { err "update needs a git checkout of MeowAI"; exit 1; }
+  (cd "$ROOT" && git pull --ff-only && cargo build --release -p meowd && npm install --silent && npm run build --silent)
+  ok "Updated. Restart with: meowai restart"
+}
+
+cmd_uninstall() {
+  local purge=0; [ "${1:-}" = "--purge" ] && purge=1
+  running && cmd_stop
+  if [ "$purge" = "1" ]; then
+    printf 'This deletes EVERYTHING in %s (models, downloads, keys, DB). Continue? [y/N] ' "$HOME_DIR"
+    read -r ans; case "$ans" in y|Y|yes|YES) ;; *) say "Aborted."; return 1 ;; esac
+    rm -rf "$HOME_DIR"
+    ok "Removed $HOME_DIR"
+    local bin; bin="$(find_meowd || true)"
+    [ -n "$bin" ] && rm -f "$bin" && ok "Removed binary $bin"
+  else
+    ok "Daemon stopped. Data kept in $HOME_DIR — re-run 'meowai uninstall --purge' to delete it."
+  fi
+}
+
+# ---- Main ------------------------------------------------------------------
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  help|-h|--help) cmd_help ;;
+  version|-v|--version) echo "meowai $MEOWAI_VERSION" ;;
+  home) echo "$HOME_DIR" ;;
+  setup|init) cmd_setup ;;
+  start|up) cmd_start "$@" ;;
+  stop|down) cmd_stop ;;
+  restart) cmd_stop; cmd_start ;;
+  status|st) cmd_status ;;
+  models|list|ls) cmd_models ;;
+  presets) cmd_presets ;;
+  search|find) cmd_search "$@" ;;
+  install|add|pull|download) cmd_install "$@" ;;
+  load|run) cmd_load "$@" ;;
+  unload) cmd_unload ;;
+  resume) cmd_resume "$@" ;;
+  remove|rm|delete|uninstall-model) cmd_remove "$@" ;;
+  ask|chat) cmd_ask "$@" ;;
+  keys|key) cmd_keys "$@" ;;
+  endpoints|api) cmd_endpoints ;;
+  doctor|check) cmd_doctor ;;
+  repair|fix) cmd_repair ;;
+  open|ui) cmd_open "$@" ;;
+  backup) cmd_backup "$@" ;;
+  update|upgrade) cmd_update ;;
+  uninstall) cmd_uninstall "$@" ;;
+  *) err "Unknown command: $cmd"; say "Run 'meowai help' for available commands."; exit 1 ;;
+esac

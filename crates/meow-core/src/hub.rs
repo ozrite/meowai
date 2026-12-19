@@ -1,0 +1,1162 @@
+//! Hugging Face model hub client + accountable, resumable download manager.
+//!
+//! Every downloaded byte lands inside the MeowAI root:
+//!   downloads/<artifact-id>.part  →  models/<repo>/<filename>
+//! SQLite records the expected size/hash, progress, status, and shard group.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, Context, Result};
+use futures_util::StreamExt;
+use parking_lot::Mutex;
+use reqwest::{header, Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    config::Config,
+    db::{
+        now_secs, Artifact, Db, STATUS_DOWNLOADING, STATUS_FAILED, STATUS_INTERRUPTED,
+        STATUS_PENDING, STATUS_READY, STATUS_VERIFYING,
+    },
+    fit::{self, FitEstimate, FitInput},
+    gguf::{self, parse_shard},
+    hardware::HardwareSnapshot,
+    inventory::stable_id,
+};
+
+const USER_AGENT: &str = concat!(
+    "MeowAI/",
+    env!("CARGO_PKG_VERSION"),
+    " (open-source local inference)"
+);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubFile {
+    pub filename: String,
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+    pub shard_index: Option<u32>,
+    pub shard_total: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubVariant {
+    pub key: String,
+    pub label: String,
+    pub quant: Option<String>,
+    pub files: Vec<HubFile>,
+    pub total_bytes: u64,
+    pub group_id: String,
+    pub fit: FitEstimate,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubModelDetail {
+    pub repo_id: String,
+    pub author: Option<String>,
+    pub downloads: u64,
+    pub likes: u64,
+    pub pipeline_tag: Option<String>,
+    pub last_modified: Option<String>,
+    pub gated: Value,
+    pub tags: Vec<String>,
+    pub uncensored: bool,
+    pub license: Option<String>,
+    pub total_repo_bytes: u64,
+    pub variants: Vec<HubVariant>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSearchItem {
+    pub id: String,
+    pub author: Option<String>,
+    pub downloads: u64,
+    pub likes: u64,
+    pub pipeline_tag: Option<String>,
+    pub last_modified: Option<String>,
+    pub gated: Value,
+    pub tags: Vec<String>,
+    pub uncensored: bool,
+    pub approx_repo_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubPreset {
+    pub id: String,
+    pub title: String,
+    pub repo_id: String,
+    pub blurb: String,
+    pub tags: Vec<String>,
+    pub featured: bool,
+}
+
+pub fn presets() -> Vec<HubPreset> {
+    vec![
+        HubPreset {
+            id: "qwen4-35b-uncensored".into(),
+            title: "Qwen4 35B-A3B Uncensored".into(),
+            repo_id: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF".into(),
+            blurb: "Sparse MoE, abliterated community GGUFs. Pick IQ2/IQ3 for 16 GB; IQ4_XS+ shines with a GPU.".into(),
+            tags: vec!["uncensored".into(), "moe".into(), "35B-A3B".into(), "gguf".into()],
+            featured: true,
+        },
+        HubPreset {
+            id: "qwen35-4b-heretic".into(),
+            title: "Qwen3.5 4B UNCENSORED heretic".into(),
+            repo_id: "mradermacher/DeepSeek-V4-Pro-Qwen3.5-4B-UNCENSORED-heretic-GGUF".into(),
+            blurb: "Small, fast uncensored dense model with single-file GGUF quants. Great starter on 8–16 GB machines.".into(),
+            tags: vec!["uncensored".into(), "starter".into(), "4B".into(), "gguf".into()],
+            featured: true,
+        },
+        HubPreset {
+            id: "qwen35-08b".into(),
+            title: "Qwen3.5 0.8B — quick test".into(),
+            repo_id: "unsloth/Qwen3.5-0.8B-GGUF".into(),
+            blurb: "Tiny official-style quant build for smoke tests and low-power machines.".into(),
+            tags: vec!["starter".into(), "0.8B".into(), "gguf".into()],
+            featured: false,
+        },
+        HubPreset {
+            id: "deepseek-v41-flash".into(),
+            title: "DeepSeek V4.1 Flash 1214".into(),
+            repo_id: "unsloth/DeepSeek-V4.1-Flash-1214-GGUF".into(),
+            blurb: "Frontier sparse MoE. Needs substantial RAM/VRAM; MeowAI reports honest fit before download.".into(),
+            tags: vec!["frontier".into(), "moe".into(), "deepseek".into(), "gguf".into()],
+            featured: true,
+        },
+        HubPreset {
+            id: "kimi-k3".into(),
+            title: "Kimi K3".into(),
+            repo_id: "unsloth/Kimi-K3-GGUF".into(),
+            blurb: "2.8T-parameter sparse MoE. On small machines it can only disk-stream; expect seconds per token.".into(),
+            tags: vec!["frontier".into(), "moe".into(), "kimi".into(), "gguf".into()],
+            featured: false,
+        },
+    ]
+}
+
+#[derive(Clone)]
+pub struct Hub {
+    config: Config,
+    db: Arc<Db>,
+    http: Client,
+    endpoint: String,
+    hf_token: Option<String>,
+    reserve_ram_mib: u64,
+    active: Arc<Mutex<HashMap<String, CancellationToken>>>,
+}
+
+impl Hub {
+    pub fn new(config: Config, db: Arc<Db>) -> Result<Self> {
+        let http = Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(300))
+            .build()
+            .context("building HTTP client")?;
+        Ok(Self {
+            endpoint: config.hf_endpoint.clone(),
+            hf_token: config.hf_token.clone(),
+            reserve_ram_mib: config.reserve_ram_mib,
+            config,
+            db,
+            http,
+            active: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.hf_token {
+            Some(t) => req.bearer_auth(t),
+            None => req,
+        }
+    }
+
+    pub fn active_groups(&self) -> Vec<String> {
+        self.active.lock().keys().cloned().collect()
+    }
+
+    pub fn group_id_for(repo_id: &str, variant_key: &str) -> String {
+        stable_id("mdl_", &format!("{repo_id}::{variant_key}"))
+    }
+
+    fn encode_path(path: &str) -> String {
+        path.split('/')
+            .map(|seg| urlencoding::encode(seg).into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    pub async fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        uncensored_only: bool,
+        hardware: &HardwareSnapshot,
+    ) -> Result<Vec<HubSearchItem>> {
+        let _ = hardware;
+        let limit = limit.clamp(1, 50);
+        let mut req = self
+            .http
+            .get(format!("{}/api/models", self.endpoint))
+            .query(&[
+                ("search", query.trim().to_string()),
+                ("filter", "gguf".to_string()),
+                ("sort", "downloads".to_string()),
+                ("direction", "-1".to_string()),
+                ("limit", limit.to_string()),
+                ("full", "false".to_string()),
+            ]);
+        req = self.auth(req);
+        let resp = req.send().await.context("searching Hugging Face")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("Hugging Face returned HTTP {}", resp.status()));
+        }
+        let rows: Vec<Value> = resp.json().await.context("decoding Hugging Face search")?;
+        let mut out = Vec::new();
+        for row in rows {
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let tags = value_strings(row.get("tags"));
+            let uncensored = looks_uncensored(&id, &tags);
+            if uncensored_only && !uncensored {
+                continue;
+            }
+            out.push(HubSearchItem {
+                author: id.split('/').next().map(str::to_string),
+                id,
+                downloads: row.get("downloads").and_then(Value::as_u64).unwrap_or(0),
+                likes: row.get("likes").and_then(Value::as_u64).unwrap_or(0),
+                pipeline_tag: row
+                    .get("pipeline_tag")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                last_modified: row
+                    .get("lastModified")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                gated: row.get("gated").cloned().unwrap_or(Value::Bool(false)),
+                tags,
+                uncensored,
+                approx_repo_bytes: row
+                    .get("usedStorage")
+                    .or_else(|| row.get("used_storage"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn model_detail(
+        &self,
+        repo_id: &str,
+        hardware: &HardwareSnapshot,
+    ) -> Result<HubModelDetail> {
+        validate_repo_id(repo_id)?;
+        let url = format!(
+            "{}/api/models/{}?blobs=true",
+            self.endpoint,
+            Self::encode_path(repo_id)
+        );
+        let resp = self
+            .auth(self.http.get(url))
+            .send()
+            .await
+            .with_context(|| format!("fetching {repo_id}"))?;
+        if resp.status() == StatusCode::UNAUTHORIZED || resp.status() == StatusCode::FORBIDDEN {
+            return Err(anyhow!(
+                "Hugging Face refused access to {repo_id} (HTTP {}). Set HF_TOKEN for gated/private repositories.",
+                resp.status().as_u16()
+            ));
+        }
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "Hugging Face returned HTTP {} for {repo_id}",
+                resp.status().as_u16()
+            ));
+        }
+        let body: Value = resp.json().await.context("decoding model metadata")?;
+        let detail = build_model_detail(repo_id, &body, hardware, self.reserve_ram_mib);
+        Ok(detail)
+    }
+
+    /// Create (or reuse) artifact records for one variant and start/resume downloads.
+    pub async fn start_download(
+        &self,
+        repo_id: &str,
+        variant_key: &str,
+        hardware: &HardwareSnapshot,
+    ) -> Result<(String, bool)> {
+        let detail = self.model_detail(repo_id, hardware).await?;
+        let variant = detail
+            .variants
+            .iter()
+            .find(|v| v.key == variant_key)
+            .ok_or_else(|| anyhow!("variant '{variant_key}' was not found in {repo_id}"))?;
+        let now = now_secs();
+        for (order, f) in variant.files.iter().enumerate() {
+            validate_filename(&f.filename)?;
+            let id = stable_id("art_", &format!("{repo_id}::{}", f.filename));
+            let existing = self.db.get_artifact(&id)?;
+            let artifact = Artifact {
+                id,
+                kind: "model".into(),
+                source: "hub".into(),
+                repo_id: Some(repo_id.to_string()),
+                filename: f.filename.clone(),
+                name: repo_id.to_string(),
+                rel_path: format!("models/{}/{}", repo_id, f.filename),
+                url: format!(
+                    "{}/{}/resolve/main/{}?download=true",
+                    self.endpoint,
+                    Self::encode_path(repo_id),
+                    Self::encode_path(&f.filename)
+                ),
+                expected_bytes: f.size,
+                downloaded_bytes: existing.as_ref().map(|e| e.downloaded_bytes).unwrap_or(0),
+                sha256: f.sha256.clone(),
+                status: if existing
+                    .as_ref()
+                    .map(|e| e.status == STATUS_READY)
+                    .unwrap_or(false)
+                {
+                    STATUS_READY.to_string()
+                } else {
+                    STATUS_PENDING.to_string()
+                },
+                error: None,
+                group_id: Some(variant.group_id.clone()),
+                group_order: order as i32,
+                shard_index: f.shard_index,
+                shard_total: f.shard_total,
+                variant: Some(variant.label.clone()),
+                created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+                updated_at: now,
+                completed_at: existing.as_ref().and_then(|e| e.completed_at),
+            };
+            self.db.save_artifact(&artifact)?;
+        }
+        let started = self.spawn_worker(variant.group_id.clone());
+        Ok((variant.group_id.clone(), started))
+    }
+
+    /// Resume a previously interrupted/failed group using its stored artifacts.
+    pub fn resume_group(&self, group_id: &str) -> Result<bool> {
+        let artifacts = self.db.find_artifacts_by_group(group_id)?;
+        if artifacts.is_empty() {
+            return Err(anyhow!("model group not found"));
+        }
+        if artifacts.iter().all(|a| a.status == STATUS_READY) {
+            return Ok(false);
+        }
+        Ok(self.spawn_worker(group_id.to_string()))
+    }
+
+    fn spawn_worker(&self, group_id: String) -> bool {
+        {
+            let mut active = self.active.lock();
+            if active.contains_key(&group_id) {
+                return false;
+            }
+            active.insert(group_id.clone(), CancellationToken::new());
+        }
+        let this = self.clone();
+        let token = self.active.lock().get(&group_id).cloned().expect("token");
+        tokio::spawn(async move {
+            if let Err(e) = this.run_worker(&group_id, &token).await {
+                tracing::warn!(group = %group_id, error = %e, "download worker ended with error");
+            }
+            this.active.lock().remove(&group_id);
+        });
+        true
+    }
+
+    pub fn cancel_group(&self, group_id: &str) -> bool {
+        if let Some(tok) = self.active.lock().get(group_id) {
+            tok.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn stop_group(&self, group_id: &str) {
+        if !self.cancel_group(group_id) {
+            return;
+        }
+        for _ in 0..100 {
+            if !self.active.lock().contains_key(group_id) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn run_worker(&self, group_id: &str, token: &CancellationToken) -> Result<()> {
+        let artifacts = self.db.find_artifacts_by_group(group_id)?;
+        for a in artifacts {
+            if a.status == STATUS_READY {
+                continue;
+            }
+            if token.is_cancelled() {
+                self.mark_interrupted(&a, "Cancelled; partial kept for resume")?;
+                return Ok(());
+            }
+            match self.download_one(&a, token).await {
+                Ok(()) => {}
+                Err(DownloadError::Cancelled) => {
+                    self.mark_interrupted(&a, "Cancelled; partial kept for resume")?;
+                    return Ok(());
+                }
+                Err(DownloadError::Other(e)) => {
+                    self.patch(&a, |x| {
+                        x.status = STATUS_FAILED.into();
+                        x.error = Some(e.to_string());
+                    })?;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_interrupted(&self, a: &Artifact, why: &str) -> Result<()> {
+        let existing = self
+            .db
+            .get_artifact(&a.id)?
+            .ok_or_else(|| anyhow!("artifact vanished"))?;
+        if existing.status == STATUS_READY {
+            return Ok(());
+        }
+        self.patch(&existing, |x| {
+            x.status = STATUS_INTERRUPTED.into();
+            x.error = Some(why.into());
+        })
+    }
+
+    fn patch(&self, a: &Artifact, f: impl FnOnce(&mut Artifact)) -> Result<()> {
+        let mut cur = self
+            .db
+            .get_artifact(&a.id)?
+            .ok_or_else(|| anyhow!("artifact '{}' no longer in ledger", a.filename))?;
+        f(&mut cur);
+        cur.updated_at = now_secs();
+        self.db.save_artifact(&cur)
+    }
+
+    async fn download_one(
+        &self,
+        a: &Artifact,
+        token: &CancellationToken,
+    ) -> Result<(), DownloadError> {
+        let final_path = self
+            .config
+            .safe_rel_path(&a.rel_path)
+            .map_err(DownloadError::Other)?;
+        let part_rel = a.part_rel_path();
+        let part_path = self
+            .config
+            .safe_rel_path(&part_rel)
+            .map_err(DownloadError::Other)?;
+        if let Some(parent) = final_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| DownloadError::Other(e.into()))?;
+        }
+        if let Some(parent) = part_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| DownloadError::Other(e.into()))?;
+        }
+
+        // Already-final file from a previous attempt: verify in place.
+        if final_path.is_file() {
+            let existing_len = tokio::fs::metadata(&final_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let size_ok = a.expected_bytes.map(|e| e == existing_len).unwrap_or(true);
+            if !size_ok {
+                let _ = tokio::fs::remove_file(&final_path).await;
+            } else {
+                self.patch(a, |x| {
+                    x.status = STATUS_VERIFYING.into();
+                    x.error = None;
+                    x.downloaded_bytes = existing_len;
+                })
+                .map_err(DownloadError::Other)?;
+                return self
+                    .verify_and_promote(a, &part_path, &final_path, false)
+                    .await;
+            }
+        }
+
+        let mut offset = tokio::fs::metadata(&part_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mut expected = a.expected_bytes;
+        if let Some(exp) = expected {
+            if offset > exp {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                offset = 0;
+            }
+        }
+
+        if expected.map(|e| e == offset).unwrap_or(false) && offset > 0 {
+            self.patch(a, |x| {
+                x.status = STATUS_VERIFYING.into();
+                x.error = None;
+                x.downloaded_bytes = offset;
+            })
+            .map_err(DownloadError::Other)?;
+            return self
+                .verify_and_promote(a, &part_path, &final_path, true)
+                .await;
+        }
+
+        self.patch(a, |x| {
+            x.status = STATUS_DOWNLOADING.into();
+            x.error = None;
+            x.downloaded_bytes = offset;
+        })
+        .map_err(DownloadError::Other)?;
+
+        let mut req = self.http.get(&a.url);
+        req = self.auth(req);
+        if offset > 0 {
+            req = req.header(header::RANGE, format!("bytes={offset}-"));
+        }
+        // The API detail request may have a shorter timeout than a multi-GB body;
+        // the stream itself is not bounded by the request-level timeout once headers arrive.
+        let resp = tokio::select! {
+            _ = token.cancelled() => return Err(DownloadError::Cancelled),
+            r = req.send() => r.map_err(|e| DownloadError::Other(e.into()))?,
+        };
+
+        let append;
+        if resp.status() == StatusCode::PARTIAL_CONTENT {
+            append = offset > 0;
+        } else if resp.status().is_success() {
+            // Server ignored Range: restart cleanly.
+            append = false;
+            offset = 0;
+        } else if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            if expected == Some(offset) && offset > 0 {
+                return self
+                    .verify_and_promote(a, &part_path, &final_path, true)
+                    .await;
+            }
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(DownloadError::Other(anyhow!(
+                "server rejected resume range (HTTP 416); partial file reset, retry download"
+            )));
+        } else if resp.status() == StatusCode::UNAUTHORIZED
+            || resp.status() == StatusCode::FORBIDDEN
+        {
+            return Err(DownloadError::Other(anyhow!(
+                "download unauthorized (HTTP {}). Set HF_TOKEN if this repository is gated.",
+                resp.status().as_u16()
+            )));
+        } else {
+            return Err(DownloadError::Other(anyhow!(
+                "download failed with HTTP {} for {}",
+                resp.status().as_u16(),
+                a.filename
+            )));
+        }
+
+        if expected.is_none() {
+            if let Some(total) = resp
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.rsplit('/').next())
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                expected = Some(total);
+            } else if let Some(len) = resp.content_length() {
+                expected = Some(len + offset);
+            }
+            if let Some(exp) = expected {
+                let art = a.clone();
+                self.patch(&art, |x| x.expected_bytes = Some(exp))
+                    .map_err(DownloadError::Other)?;
+            }
+        }
+
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.create(true).write(true);
+        if append {
+            opts.append(true);
+        } else {
+            opts.truncate(true);
+        }
+        let mut file = opts
+            .open(&part_path)
+            .await
+            .map_err(|e| DownloadError::Other(e.into()))?;
+        let mut stream = resp.bytes_stream();
+        let mut written = offset;
+        let mut last_save = Instant::now();
+        let mut last_saved_bytes = written;
+
+        loop {
+            let next = tokio::select! {
+                _ = token.cancelled() => {
+                    let _ = file.flush().await;
+                    let art = a.clone();
+                    let _ = self.patch(&art, |x| { x.downloaded_bytes = written; });
+                    return Err(DownloadError::Cancelled);
+                }
+                n = stream.next() => n,
+            };
+            match next {
+                Some(Ok(chunk)) => {
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|e| DownloadError::Other(e.into()))?;
+                    written += chunk.len() as u64;
+                    let every_bytes = 32 * 1024 * 1024;
+                    if last_save.elapsed() >= Duration::from_secs(1)
+                        || written.saturating_sub(last_saved_bytes) >= every_bytes
+                    {
+                        file.flush()
+                            .await
+                            .map_err(|e| DownloadError::Other(e.into()))?;
+                        let art = a.clone();
+                        self.patch(&art, |x| {
+                            x.downloaded_bytes = written;
+                            x.status = STATUS_DOWNLOADING.into();
+                        })
+                        .map_err(DownloadError::Other)?;
+                        last_save = Instant::now();
+                        last_saved_bytes = written;
+                    }
+                }
+                Some(Err(e)) => {
+                    let _ = file.flush().await;
+                    let art = a.clone();
+                    let _ = self.patch(&art, |x| {
+                        x.downloaded_bytes = written;
+                    });
+                    return Err(DownloadError::Other(e.into()));
+                }
+                None => break,
+            }
+        }
+        file.flush()
+            .await
+            .map_err(|e| DownloadError::Other(e.into()))?;
+        file.sync_data()
+            .await
+            .map_err(|e| DownloadError::Other(e.into()))?;
+        drop(file);
+
+        if let Some(exp) = expected {
+            if written != exp {
+                let art = a.clone();
+                let _ = self.patch(&art, |x| {
+                    x.downloaded_bytes = written;
+                    x.error = Some(format!(
+                        "Expected {exp} bytes but received {written}; partial kept for resume"
+                    ));
+                });
+                return Err(DownloadError::Other(anyhow!(
+                    "size mismatch for {}: expected {exp}, received {written}",
+                    a.filename
+                )));
+            }
+        }
+
+        self.patch(a, |x| {
+            x.status = STATUS_VERIFYING.into();
+            x.downloaded_bytes = written;
+            x.error = None;
+        })
+        .map_err(DownloadError::Other)?;
+        self.verify_and_promote(a, &part_path, &final_path, true)
+            .await
+    }
+
+    async fn verify_and_promote(
+        &self,
+        a: &Artifact,
+        part_path: &Path,
+        final_path: &Path,
+        from_part: bool,
+    ) -> Result<(), DownloadError> {
+        let source = if from_part { part_path } else { final_path };
+        let len = tokio::fs::metadata(source)
+            .await
+            .map_err(|e| DownloadError::Other(e.into()))?
+            .len();
+        if let Some(exp) = a.expected_bytes {
+            if len != exp {
+                return Err(DownloadError::Other(anyhow!(
+                    "size mismatch for {}: expected {exp}, got {len}",
+                    a.filename
+                )));
+            }
+        }
+        if let Some(expected_hash) = a.sha256.as_deref().filter(|s| !s.is_empty()) {
+            let mut file = tokio::fs::File::open(source)
+                .await
+                .map_err(|e| DownloadError::Other(e.into()))?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 1024 * 1024];
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .await
+                    .map_err(|e| DownloadError::Other(e.into()))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            let actual = hex::encode(hasher.finalize());
+            if !actual.eq_ignore_ascii_case(expected_hash) {
+                drop(file);
+                let _ = tokio::fs::remove_file(source).await;
+                let art = a.clone();
+                let _ = self.patch(&art, |x| {
+                    x.status = STATUS_FAILED.into();
+                    x.downloaded_bytes = 0;
+                    x.error = Some(format!("SHA-256 mismatch; corrupted partial was removed (expected {expected_hash}, got {actual})"));
+                });
+                return Err(DownloadError::Other(anyhow!(
+                    "SHA-256 mismatch for {}; corrupted partial removed",
+                    a.filename
+                )));
+            }
+        }
+        if from_part {
+            if final_path.exists() {
+                let _ = tokio::fs::remove_file(final_path).await;
+            }
+            tokio::fs::rename(part_path, final_path)
+                .await
+                .map_err(|e| DownloadError::Other(e.into()))?;
+        }
+        let now = now_secs();
+        self.patch(a, |x| {
+            x.status = STATUS_READY.into();
+            x.downloaded_bytes = len;
+            x.error = None;
+            x.completed_at = Some(now);
+        })
+        .map_err(DownloadError::Other)?;
+        Ok(())
+    }
+}
+
+enum DownloadError {
+    Cancelled,
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DownloadError::Cancelled => write!(f, "cancelled"),
+            DownloadError::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+pub fn build_model_detail(
+    repo_id: &str,
+    body: &Value,
+    hardware: &HardwareSnapshot,
+    reserve_ram_mib: u64,
+) -> HubModelDetail {
+    let tags = value_strings(body.get("tags"));
+    let mut files: Vec<HubFile> = Vec::new();
+    let mut total_repo_bytes = 0u64;
+    if let Some(siblings) = body.get("siblings").and_then(Value::as_array) {
+        for s in siblings {
+            let filename = s
+                .get("rfilename")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if filename.is_empty() {
+                continue;
+            }
+            let size = s.get("size").and_then(Value::as_u64).or_else(|| {
+                s.get("lfs")
+                    .and_then(|l| l.get("size"))
+                    .and_then(Value::as_u64)
+            });
+            let sha256 = s
+                .get("lfs")
+                .and_then(|l| l.get("sha256"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if let Some(sz) = size {
+                total_repo_bytes = total_repo_bytes.saturating_add(sz);
+            }
+            if !is_runnable_gguf(&filename) {
+                continue;
+            }
+            let shard = parse_shard(&filename);
+            files.push(HubFile {
+                filename,
+                size,
+                sha256,
+                shard_index: shard.as_ref().map(|s| s.index),
+                shard_total: shard.as_ref().map(|s| s.total),
+            });
+        }
+    }
+
+    // Group shards by their canonical variant name.
+    let mut groups: BTreeMap<String, Vec<HubFile>> = BTreeMap::new();
+    for f in files {
+        let key = variant_key_for(&f.filename);
+        groups.entry(key).or_default().push(f);
+    }
+
+    let mut variants: Vec<HubVariant> = Vec::new();
+    for (key, mut vfiles) in groups {
+        vfiles.sort_by(|a, b| {
+            a.shard_index
+                .unwrap_or(0)
+                .cmp(&b.shard_index.unwrap_or(0))
+                .then_with(|| a.filename.cmp(&b.filename))
+        });
+        let total_bytes: u64 = vfiles.iter().filter_map(|f| f.size).sum();
+        let quant = gguf::quant_from_filename(&vfiles[0].filename)
+            .or_else(|| quant_from_variant_name(&key));
+        let group_id = Hub::group_id_for(repo_id, &key);
+        let likely_moe = looks_moe(repo_id, &key);
+        let est = fit::estimate(FitInput {
+            size_bytes: total_bytes.max(1),
+            gguf: None,
+            likely_moe,
+            already_on_disk: false,
+            hardware,
+            reserve_ram_mib,
+        });
+        let label = key
+            .replace(['_', '-'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        variants.push(HubVariant {
+            key,
+            label,
+            quant,
+            files: vfiles,
+            total_bytes,
+            group_id,
+            fit: est,
+        });
+    }
+    variants.sort_by(|a, b| {
+        a.total_bytes
+            .cmp(&b.total_bytes)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+
+    let license = body
+        .get("cardData")
+        .and_then(|c| c.get("license"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            tags.iter()
+                .find_map(|t| t.strip_prefix("license:").map(str::to_string))
+        });
+
+    let author = body
+        .get("author")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| repo_id.split('/').next().map(str::to_string));
+
+    HubModelDetail {
+        author,
+        downloads: body.get("downloads").and_then(Value::as_u64).unwrap_or(0),
+        likes: body.get("likes").and_then(Value::as_u64).unwrap_or(0),
+        pipeline_tag: body
+            .get("pipeline_tag")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        last_modified: body
+            .get("lastModified")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        gated: body.get("gated").cloned().unwrap_or(Value::Bool(false)),
+        uncensored: looks_uncensored(repo_id, &tags),
+        license,
+        total_repo_bytes,
+        variants,
+        tags,
+        repo_id: repo_id.to_string(),
+    }
+}
+
+pub fn compute_group_fit(
+    artifacts: &[Artifact],
+    hardware: &HardwareSnapshot,
+    reserve_ram_mib: u64,
+) -> FitEstimate {
+    let total_bytes: u64 = artifacts
+        .iter()
+        .map(|a| a.expected_bytes.unwrap_or(a.downloaded_bytes))
+        .sum();
+    let first = artifacts
+        .iter()
+        .min_by_key(|a| (a.group_order, a.filename.clone()));
+    let name = first.map(|a| a.filename.as_str()).unwrap_or("");
+    let variation = first.and_then(|a| a.variant.as_deref()).unwrap_or("");
+    fit::estimate(FitInput {
+        size_bytes: total_bytes.max(1),
+        gguf: None,
+        likely_moe: looks_moe(name, variation),
+        already_on_disk: false,
+        hardware,
+        reserve_ram_mib,
+    })
+}
+
+/// Fit using real GGUF metadata when the primary shard exists on disk.
+pub fn compute_group_fit_precise(
+    config: &Config,
+    artifacts: &[Artifact],
+    hardware: &HardwareSnapshot,
+    reserve_ram_mib: u64,
+) -> FitEstimate {
+    let total_bytes: u64 = artifacts
+        .iter()
+        .map(|a| a.expected_bytes.unwrap_or(a.downloaded_bytes))
+        .sum();
+    let first = artifacts
+        .iter()
+        .min_by_key(|a| (a.group_order, a.filename.clone()));
+    let name = first.map(|a| a.filename.as_str()).unwrap_or("");
+    let variation = first.and_then(|a| a.variant.as_deref()).unwrap_or("");
+    let path = first.and_then(|a| config.safe_rel_path(&a.rel_path).ok());
+    let gguf_info = path
+        .as_deref()
+        .filter(|p| p.is_file())
+        .and_then(|p| gguf::parse_file(p).ok());
+    let already_on_disk = artifacts.iter().all(|a| a.status == STATUS_READY)
+        && artifacts.iter().all(|a| {
+            config
+                .safe_rel_path(&a.rel_path)
+                .map(|p| p.is_file())
+                .unwrap_or(false)
+        });
+    fit::estimate(FitInput {
+        size_bytes: total_bytes.max(1),
+        gguf: gguf_info.as_ref(),
+        likely_moe: looks_moe(name, variation),
+        already_on_disk,
+        hardware,
+        reserve_ram_mib,
+    })
+}
+
+fn is_runnable_gguf(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") {
+        return false;
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    // Vision projectors are companions, not standalone chat models.
+    !(base.contains("mmproj") || base.contains("projector") || base.starts_with("consolidated"))
+}
+
+pub fn variant_key_for(filename: &str) -> String {
+    let base = filename.rsplit('/').next().unwrap_or(filename);
+    if let Some(shard) = parse_shard(filename) {
+        shard.prefix
+    } else {
+        base.strip_suffix(".gguf")
+            .or_else(|| base.strip_suffix(".GGUF"))
+            .unwrap_or(base)
+            .to_string()
+    }
+}
+
+fn quant_from_variant_name(key: &str) -> Option<String> {
+    let tokens = key.split(['-', '_', '.']).collect::<Vec<_>>();
+    let known = [
+        "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "IQ3_XS", "IQ3_S",
+        "IQ3_M", "IQ4_XS", "IQ4_NL", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q4_K_S", "Q4_K_M",
+        "Q5_K_S", "Q5_K_M", "Q6_K", "Q8_0", "F16", "BF16", "F32",
+    ];
+    // Longest tokens with multi-part names are matched through filename
+    // heuristics in gguf::quant_from_filename; fall back to a simple scan.
+    let lower = key.to_ascii_uppercase();
+    for k in known {
+        let needle = k.replace('_', "-");
+        if lower.contains(k) || lower.contains(&needle) {
+            return Some(k.to_string());
+        }
+    }
+    let _ = tokens;
+    None
+}
+
+pub fn looks_uncensored(id: &str, tags: &[String]) -> bool {
+    let hay = format!(
+        "{} {}",
+        id.to_ascii_lowercase(),
+        tags.join(" ").to_ascii_lowercase()
+    );
+    [
+        "uncensored",
+        "abliterated",
+        "heretic",
+        "openuncensored",
+        "unaligned",
+    ]
+    .iter()
+    .any(|k| hay.contains(k))
+}
+
+pub fn looks_moe(a: &str, b: &str) -> bool {
+    let hay = format!("{} {}", a, b).to_ascii_lowercase();
+    [
+        "moe",
+        "a3b",
+        "a2b",
+        "a10b",
+        "a22b",
+        "a17b",
+        "kimi",
+        "deepseek",
+        "35b-a",
+        "30b-a",
+        "qwen4-35b",
+        "qwen3-30b",
+    ]
+    .iter()
+    .any(|k| hay.contains(k))
+}
+
+fn value_strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn validate_repo_id(repo_id: &str) -> Result<()> {
+    let repo_id = repo_id.trim();
+    if repo_id.is_empty() || repo_id.len() > 200 {
+        return Err(anyhow!("invalid repository id"));
+    }
+    if repo_id.starts_with('/') || repo_id.ends_with('/') || repo_id.contains("//") {
+        return Err(anyhow!("invalid repository id"));
+    }
+    for seg in repo_id.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(anyhow!("invalid repository id"));
+        }
+        if !seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(anyhow!("invalid character in repository id"));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_filename(filename: &str) -> Result<()> {
+    if filename.is_empty() || filename.starts_with('/') || filename.contains('\\') {
+        return Err(anyhow!("invalid model filename"));
+    }
+    for seg in filename.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(anyhow!("invalid model filename"));
+        }
+    }
+    Ok(())
+}
+
+/// Best-effort file path helper used by tests and the UI preview.
+pub fn preview_final_path(config: &Config, repo_id: &str, filename: &str) -> Result<PathBuf> {
+    validate_repo_id(repo_id)?;
+    validate_filename(filename)?;
+    config.safe_rel_path(&format!("models/{repo_id}/{filename}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn groups_shards_and_ignores_projectors() {
+        let body = json!({
+            "downloads": 10,
+            "likes": 2,
+            "tags": ["gguf", "uncensored", "license:apache-2.0"],
+            "siblings": [
+                {"rfilename": "model-Q4_K_M-00001-of-00002.gguf", "size": 100, "lfs": {"sha256": "aa"}},
+                {"rfilename": "model-Q4_K_M-00002-of-00002.gguf", "size": 200},
+                {"rfilename": "mmproj-F16.gguf", "size": 50},
+                {"rfilename": "README.md", "size": 5}
+            ]
+        });
+        let hw = HardwareSnapshot {
+            os: "test".into(),
+            arch: "arm64".into(),
+            cpu_name: "Test".into(),
+            physical_cores: 4,
+            logical_cores: 8,
+            total_ram_bytes: 16 * 1024 * 1024 * 1024,
+            available_ram_bytes: 10 * 1024 * 1024 * 1024,
+            unified_memory: true,
+            gpus: vec![],
+            disk_total_bytes: 1000 * 1024 * 1024 * 1024,
+            disk_free_bytes: 500 * 1024 * 1024 * 1024,
+            home_disk_free_bytes: 500 * 1024 * 1024 * 1024,
+            captured_at: 0,
+        };
+        let detail = build_model_detail("meow/test-uncensored-GGUF", &body, &hw, 2048);
+        assert!(detail.uncensored);
+        assert_eq!(detail.license.as_deref(), Some("apache-2.0"));
+        assert_eq!(detail.variants.len(), 1);
+        assert_eq!(detail.variants[0].files.len(), 2);
+        assert_eq!(detail.variants[0].total_bytes, 300);
+        assert_eq!(detail.variants[0].files[0].sha256.as_deref(), Some("aa"));
+    }
+
+    #[test]
+    fn rejects_traversal() {
+        assert!(validate_repo_id("../evil").is_err());
+        assert!(validate_filename("../evil.gguf").is_err());
+        assert!(validate_repo_id("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF").is_ok());
+    }
+}

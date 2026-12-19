@@ -1,0 +1,17 @@
+[package]
+name = "meowai-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "MeowAI desktop shell — native window for the local inference workbench"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+# The desktop shell is built on demand by the Tauri CLI, not as part of the
+# root Cargo workspace (so `cargo test --workspace` never needs a GUI toolchain).
+[workspace]

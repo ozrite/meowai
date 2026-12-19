@@ -1,0 +1,13 @@
+/target
+/node_modules
+/apps/*/node_modules
+/apps/web/dist
+/apps/desktop/src-tauri/gen
+/apps/desktop/src-tauri/target
+/.runtime
+/.meowai
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example

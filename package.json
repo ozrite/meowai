@@ -1,0 +1,17 @@
+{
+  "name": "meowai",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "workspaces": [
+    "apps/web",
+    "apps/desktop"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace @meowai/web",
+    "dev:desktop": "npm run tauri:dev --workspace @meowai/desktop",
+    "build": "npm run build --workspace @meowai/web",
+    "build:desktop": "npm run tauri:build --workspace @meowai/desktop",
+    "typecheck": "npm run typecheck --workspace @meowai/web"
+  }
+}

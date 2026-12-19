@@ -1,0 +1,329 @@
+// Shapes mirror meow-core's serde camelCase payloads. Optional where the API
+// legitimately omits data (e.g. missing file sizes on the Hub).
+
+export type FitTier = 'great' | 'good' | 'offload' | 'too_big';
+
+export interface FitEstimate {
+  tier: FitTier;
+  label: string;
+  headline: string;
+  detail: string;
+  basis: string;
+  estimated: boolean;
+  isMoe: boolean;
+  diskStreaming: boolean;
+  fullyOnGpu: boolean;
+  weightsBytes: number;
+  kvBytes: number;
+  overheadBytes: number;
+  memoryBudgetBytes: number;
+  gpuBudgetBytes: number;
+  recommendedContext: number;
+  recommendedGpuLayers: number;
+  diskSpaceNeededBytes: number;
+  availableDiskBytes: number;
+  availableRamBytes: number;
+}
+
+export interface GpuInfo {
+  name: string;
+  backend: string;
+  unifiedMemory: boolean;
+  vramTotalBytes: number | null;
+  vramFreeBytes: number | null;
+}
+
+export interface Hardware {
+  os: string;
+  arch: string;
+  cpuName: string;
+  physicalCores: number;
+  logicalCores: number;
+  totalRamBytes: number;
+  availableRamBytes: number;
+  unifiedMemory: boolean;
+  gpus: GpuInfo[];
+  diskTotalBytes: number;
+  diskFreeBytes: number;
+}
+
+export interface InventoryStats {
+  totalArtifacts: number;
+  ready: number;
+  downloading: number;
+  interrupted: number;
+  failed: number;
+  missing: number;
+  pending: number;
+  modelCount: number;
+  modelBytes: number;
+  partialBytes: number;
+  runtimeBytes: number;
+}
+
+export interface ModelFileView {
+  id: string;
+  filename: string;
+  size: number | null;
+  downloadedBytes: number;
+  status: string;
+  error: string | null;
+  sha256: string | null;
+  shardIndex: number | null;
+  shardTotal: number | null;
+  relPath: string;
+}
+
+export interface ModelGroupView {
+  groupId: string;
+  name: string;
+  repoId: string | null;
+  variant: string | null;
+  quant: string | null;
+  status: string;
+  active: boolean;
+  ready: boolean;
+  loaded: boolean;
+  loadedContext: number | null;
+  totalBytes: number;
+  downloadedBytes: number;
+  progress: number;
+  fit: FitEstimate;
+  primaryFile: string | null;
+  files: ModelFileView[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface LoadedInfo {
+  groupId: string;
+  displayName: string;
+  port: number;
+  pid: number | null;
+  contextSize: number;
+  fitTier: FitTier;
+  fitLabel: string;
+  primaryFile: string;
+  modelPath: string;
+  startedAt: number;
+}
+
+export interface Overview {
+  name: string;
+  version: string;
+  home: string;
+  startedAt: number;
+  uptimeSeconds: number;
+  hardware: Hardware;
+  stats: InventoryStats;
+  loaded: LoadedInfo | null;
+  activeDownloads: string[];
+  openaiBaseUrl: string;
+  license: string;
+  llamaServer: string | null;
+}
+
+export interface HubPreset {
+  id: string;
+  title: string;
+  repoId: string;
+  blurb: string;
+  tags: string[];
+  featured: boolean;
+}
+
+export interface HubSearchItem {
+  id: string;
+  author: string | null;
+  downloads: number;
+  likes: number;
+  pipelineTag: string | null;
+  lastModified: string | null;
+  gated: unknown;
+  tags: string[];
+  uncensored: boolean;
+  approxRepoBytes: number;
+}
+
+export interface HubFile {
+  filename: string;
+  size: number | null;
+  sha256: string | null;
+  shardIndex: number | null;
+  shardTotal: number | null;
+}
+
+export interface HubVariant {
+  key: string;
+  label: string;
+  quant: string | null;
+  files: HubFile[];
+  totalBytes: number;
+  groupId: string;
+  fit: FitEstimate;
+}
+
+export interface HubModelDetail {
+  repoId: string;
+  author: string | null;
+  downloads: number;
+  likes: number;
+  pipelineTag: string | null;
+  lastModified: string | null;
+  gated: unknown;
+  tags: string[];
+  uncensored: boolean;
+  license: string | null;
+  totalRepoBytes: number;
+  variants: HubVariant[];
+}
+
+export interface PublicKey {
+  id: string;
+  name: string;
+  prefix: string;
+  scopes: string[];
+  createdAt: number;
+  lastUsedAt: number | null;
+  revoked: boolean;
+}
+
+export interface Extension {
+  id: string;
+  kind: 'feature' | 'mcp' | 'skill' | 'tool';
+  name: string;
+  description: string;
+  config: unknown;
+  enabled: boolean;
+  source: string;
+  version: string | null;
+  installedAt: number;
+  updatedAt: number;
+}
+
+export interface Check {
+  status: 'pass' | 'warn' | 'fail';
+  name: string;
+  detail: string;
+}
+
+export interface ReconcileSummary {
+  ready: number;
+  interrupted: number;
+  missing: number;
+  registeredLocal: number;
+  incompleteGroups: number;
+  orphanPartials: number;
+}
+
+export interface OrphanFile {
+  relPath: string;
+  bytes: number;
+}
+
+export interface IncompleteGroup {
+  groupId: string;
+  name: string;
+  presentShards: number;
+  expectedShards: number;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  generatedAt: number;
+  home: string;
+  checks: Check[];
+  stats: InventoryStats;
+  reconcile: ReconcileSummary;
+  orphanPartials: OrphanFile[];
+  incompleteGroups: IncompleteGroup[];
+  llamaServer: string | null;
+  llamaVersion: string | null;
+  diskFreeBytes: number;
+}
+
+export interface Artifact {
+  id: string;
+  kind: string;
+  source: string;
+  repoId: string | null;
+  filename: string;
+  name: string;
+  relPath: string;
+  url: string | null;
+  expectedBytes: number | null;
+  downloadedBytes: number;
+  sha256: string | null;
+  status: string;
+  error: string | null;
+  groupId: string | null;
+  groupOrder: number;
+  shardIndex: number | null;
+  shardTotal: number | null;
+  variant: string | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export interface Inventory {
+  home: string;
+  artifacts: Artifact[];
+  stats: InventoryStats;
+  orphanPartials: OrphanFile[];
+  incompleteGroups: IncompleteGroup[];
+  incompleteFiles: unknown[];
+  generatedAt: number;
+}
+
+export interface Settings {
+  home: string;
+  bind: string;
+  idleUnloadSecs: number;
+  reserveRamMib: number;
+  startupTimeoutSecs: number;
+  hfEndpoint: string;
+  hfTokenConfigured: boolean;
+  localBootstrapEnabled: boolean;
+  license: string;
+  version: string;
+}
+
+export interface Bootstrap {
+  apiKey: string;
+  baseUrl: string;
+  openaiBaseUrl: string;
+  home: string;
+  version: string;
+}
+
+// ---- chat (local to the UI) ------------------------------------------------
+
+export interface ChatToolCall {
+  id?: string;
+  name: string;
+  arguments: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  reasoning?: string;
+  toolCalls?: ChatToolCall[];
+  assistantToolCalls?: unknown[];
+  pending?: boolean;
+  error?: string;
+  model?: string;
+  createdAt: number;
+  stats?: { promptTokens?: number; completionTokens?: number; durationMs?: number; tokPerSec?: number };
+  attachments?: { name: string; mime: string; dataUrl: string }[];
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: ChatMessage[];
+}
