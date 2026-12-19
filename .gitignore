@@ -1,6 +1,7 @@
 # Staged by scripts/build-desktop.sh (built binaries + pinned llama.cpp runtime)
 /apps/desktop/src-tauri/binaries/
 /apps/desktop/src-tauri/resources/llama/
+/apps/desktop/src-tauri/resources/web/
 /target
 /node_modules
 /apps/*/node_modules

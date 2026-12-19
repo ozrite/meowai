@@ -245,7 +245,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                     </div>
                     <div className="row" style={{ gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
                       {m.loaded ? (
-                        <StatusPill kind="ok">Live</StatusPill>
+                        <StatusPill kind="ok">{ctx.overview?.loaded?.streaming ? "Live · Stream" : "Live"}</StatusPill>
                       ) : m.ready ? (
                         <StatusPill kind="accent">Ready</StatusPill>
                       ) : m.status === "failed" ? (

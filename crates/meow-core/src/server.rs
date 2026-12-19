@@ -226,15 +226,22 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 fn find_web_dir(config: &Config) -> Option<std::path::PathBuf> {
+    // 1. Explicit override, then the bundled UI that ships next to the daemon
+    //    binary (macOS .app: Contents/MacOS/meowd -> Contents/Resources/web;
+    //    Windows/Linux installs: web/ or resources/web beside the exe).
+    let mut candidates = Vec::new();
     if let Some(d) = &config.web_dir {
-        if d.join("index.html").is_file() {
-            return Some(d.clone());
+        candidates.push(d.clone());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("../Resources/web"));
+            candidates.push(dir.join("resources/web"));
+            candidates.push(dir.join("web"));
         }
     }
-    let mut candidates = vec![
-        config.home.join("web"),
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps/web/dist"),
-    ];
+    candidates.push(config.home.join("web"));
+    candidates.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps/web/dist"));
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("apps/web/dist"));
         candidates.push(cwd.join("web"));

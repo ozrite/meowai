@@ -26,8 +26,9 @@ use crate::{
     config::{resolve_llama_server, Config},
     db::{now_secs, Artifact, Db, STATUS_READY},
     fit::FitTier,
-    hardware, hub,
+    gguf, hardware, hub,
     inventory::stable_id,
+    stream,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,6 +44,18 @@ pub struct LoadedInfo {
     pub primary_file: String,
     pub model_path: String,
     pub started_at: i64,
+    /// Launch profile that started the engine: `standard` or `stream`.
+    #[serde(default)]
+    pub mode: String,
+    /// Human label for the active profile: `llama.cpp` or `MeowAI Stream`.
+    #[serde(default)]
+    pub mode_label: String,
+    /// True when weights are streamed from SSD via the Stream Engine profile.
+    #[serde(default)]
+    pub streaming: bool,
+    /// Hot-expert cache size in MiB (Stream Engine only).
+    #[serde(default)]
+    pub cache_mib: Option<u32>,
 }
 
 pub struct ProxyResponse {
@@ -318,136 +331,183 @@ impl Engine {
         // Replace any resident model first (one model at a time).
         self.unload_locked(st).await;
 
-        let port = pick_port().context("allocating llama-server port")?;
+        let has_gpu = hw.gpus.iter().any(|g| g.backend != "cpu");
+        let threads = hw.logical_cores.clamp(1, 32);
+
+        // Sparse MoE models that do not fit in memory get one guarded attempt
+        // with the MeowAI Stream Engine first: hot experts in a GPU-accessible
+        // MoE cache, cold experts + Engram tables streamed from SSD with
+        // direct I/O. The standard llama.cpp profile stays as the fallback.
+        let caps = if fit.is_moe && fit.tier == FitTier::Offload && has_gpu {
+            stream::probe_runtime(&llama).await
+        } else {
+            stream::RuntimeCaps::default()
+        };
+        let gguf_info = gguf::parse_file(&primary_path).ok();
+        let plan_input = stream::PlanInput {
+            group_id: group_id.to_string(),
+            model_path: primary_path.display().to_string(),
+            has_gpu,
+            is_moe: fit.is_moe,
+            tier: fit.tier,
+            context_size: ctx,
+            context_override: ctx_override,
+            stream_ctx_override: env_u32("MEOWAI_STREAM_CTX"),
+            stream_cache_override_mib: env_u32("MEOWAI_STREAM_MIB"),
+            stream_enabled: !env_flag_disabled("MEOWAI_STREAM"),
+            caps,
+            total_ram_bytes: hw.total_ram_bytes,
+            reserve_ram_mib: cfg.reserve_ram_mib,
+            kv_bytes_per_token: gguf_info
+                .as_ref()
+                .map(|g| g.kv_bytes_per_token)
+                .unwrap_or(0),
+            model_max_context: gguf_info
+                .as_ref()
+                .and_then(|g| g.context_length)
+                .unwrap_or(32_768),
+            arch: gguf_info.as_ref().and_then(|g| g.architecture.clone()),
+            model_name: gguf_info
+                .as_ref()
+                .and_then(|g| g.name.clone())
+                .or_else(|| Some(primary.filename.clone())),
+            threads,
+            disk_ok: fit.disk_space_needed_bytes <= fit.available_disk_bytes,
+        };
+        // Launch attempts: [Stream, Standard] for streamed MoE, else [Standard].
+        let attempt_count = stream::plan_launch(&plan_input, 1).len();
+
         let mut log = OpenOptions::new()
             .create(true)
             .append(true)
             .open(cfg.llama_log_path())
             .with_context(|| format!("opening log {}", cfg.llama_log_path().display()))?;
         use std::io::Write;
-        let _ = writeln!(
-            log,
-            "\n[meowai] {} launching group={} file={} ctx={} fit={:?}",
-            now_secs(),
-            group_id,
-            primary.filename,
-            ctx,
-            fit.tier
-        );
-        let log_err = log.try_clone().context("cloning llama log handle")?;
+        let mut last_err: Option<anyhow::Error> = None;
 
-        let has_gpu = hw.gpus.iter().any(|g| g.backend != "cpu");
-        let gpu_offload = has_gpu && fit.tier != FitTier::TooBig;
-        let threads = hw.logical_cores.clamp(1, 32).to_string();
+        for idx in 0..attempt_count {
+            let port = pick_port().context("allocating llama-server port")?;
+            let specs = stream::plan_launch(&plan_input, port);
+            let spec = &specs[idx];
+            let _ = writeln!(
+                log,
+                "\n[meowai] {} launching group={} file={} mode={} ctx={} fit={:?} ({})",
+                now_secs(),
+                group_id,
+                primary.filename,
+                spec.mode.as_str(),
+                spec.context_size,
+                fit.tier,
+                spec.summary
+            );
+            let log_out = log.try_clone().context("cloning llama log handle")?;
+            let log_err = log.try_clone().context("cloning llama log handle")?;
 
-        let mut cmd = Command::new(&llama);
-        cmd.arg("--model")
-            .arg(&primary_path)
-            .arg("--host")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--alias")
-            .arg(group_id)
-            .arg("--ctx-size")
-            .arg(ctx.to_string())
-            .arg("--threads")
-            .arg(&threads)
-            .arg("--parallel")
-            .arg("1")
-            .arg("--jinja")
-            .arg("--no-webui")
-            .arg("--metrics");
-        let batch = if hw.total_ram_bytes >= 16 * 1024 * 1024 * 1024 {
-            2048
-        } else {
-            1024
-        };
-        cmd.arg("--batch-size").arg(batch.to_string());
-        cmd.arg("--ubatch-size")
-            .arg((batch / 4).max(128).to_string());
-        if gpu_offload {
-            // Let llama.cpp choose the split and automatically fit unset args
-            // against live device memory, preserving OS headroom.
-            cmd.arg("--gpu-layers")
-                .arg("auto")
-                .arg("--fit")
-                .arg("on")
-                .arg("--fit-target")
-                .arg(cfg.reserve_ram_mib.max(512).to_string())
-                .arg("--fit-ctx")
-                .arg(ctx.min(4096).to_string());
-        } else {
-            cmd.arg("--gpu-layers").arg("0").arg("--fit").arg("off");
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(log_err));
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawning {}", llama.display()))?;
-        let pid = child.id();
-
-        // Wait for /health, watching for early process exit.
-        let deadline = tokio::time::Instant::now() + cfg.startup_timeout();
-        let health_url = format!("http://127.0.0.1:{port}/health");
-        let mut healthy = false;
-        loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                let tail = log_tail(&cfg.llama_log_path());
-                return Err(anyhow!(
-                    "llama-server exited during startup ({status}). Recent log:\n{tail}"
-                ));
+            let mut cmd = Command::new(&llama);
+            cmd.args(&spec.args);
+            for (key, value) in &spec.envs {
+                cmd.env(key, value);
             }
-            if let Ok(resp) = self.inner.http.get(&health_url).send().await {
-                if resp.status().is_success() {
-                    healthy = true;
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::from(log_out))
+                .stderr(Stdio::from(log_err));
+            #[cfg(windows)]
+            {
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    last_err = Some(anyhow!("spawning {}: {e}", llama.display()));
+                    continue;
+                }
+            };
+            let pid = child.id();
+
+            // Wait for /health, watching for early process exit.
+            let deadline = tokio::time::Instant::now() + cfg.startup_timeout();
+            let health_url = format!("http://127.0.0.1:{port}/health");
+            let mut healthy = false;
+            let mut exit_status = None;
+            loop {
+                if let Ok(Some(status)) = child.try_wait() {
+                    exit_status = Some(status);
                     break;
                 }
+                if let Ok(resp) = self.inner.http.get(&health_url).send().await {
+                    if resp.status().is_success() {
+                        healthy = true;
+                        break;
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            if tokio::time::Instant::now() >= deadline {
-                break;
+            if !healthy {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let tail = log_tail(&cfg.llama_log_path());
+                let reason = match exit_status {
+                    Some(status) => format!("exited during startup ({status})"),
+                    None => format!(
+                        "did not become healthy within {}s",
+                        cfg.startup_timeout_secs
+                    ),
+                };
+                tracing::warn!(
+                    group = group_id,
+                    mode = spec.mode.as_str(),
+                    "launch attempt failed: {reason}"
+                );
+                last_err = Some(anyhow!(
+                    "llama-server {reason} [{} profile]. Recent log:\n{tail}",
+                    spec.mode.label()
+                ));
+                continue;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        if !healthy {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let tail = log_tail(&cfg.llama_log_path());
-            return Err(anyhow!(
-                "llama-server did not become healthy within {}s. Recent log:\n{tail}",
-                cfg.startup_timeout_secs
-            ));
+
+            let display_name = primary
+                .repo_id
+                .clone()
+                .unwrap_or_else(|| primary.filename.clone());
+            let info = LoadedInfo {
+                group_id: group_id.to_string(),
+                display_name,
+                port,
+                pid,
+                context_size: spec.context_size,
+                fit_tier: fit.tier,
+                fit_label: fit.label.clone(),
+                primary_file: primary.filename.clone(),
+                model_path: primary.rel_path.clone(),
+                started_at: now_secs(),
+                mode: spec.mode.as_str().to_string(),
+                mode_label: spec.mode.label().to_string(),
+                streaming: spec.streaming,
+                cache_mib: spec.cache_mib,
+            };
+            st.child = Some(child);
+            st.loaded = Some(Loaded {
+                info: info.clone(),
+                last_used_epoch: Arc::new(AtomicU64::new(now_secs().max(0) as u64)),
+            });
+            tracing::info!(
+                group = group_id,
+                port,
+                ctx = spec.context_size,
+                fit = ?fit.tier,
+                mode = spec.mode.as_str(),
+                pid = ?pid,
+                "model loaded"
+            );
+            return Ok(info);
         }
 
-        let display_name = primary
-            .repo_id
-            .clone()
-            .unwrap_or_else(|| primary.filename.clone());
-        let info = LoadedInfo {
-            group_id: group_id.to_string(),
-            display_name,
-            port,
-            pid,
-            context_size: ctx,
-            fit_tier: fit.tier,
-            fit_label: fit.label.clone(),
-            primary_file: primary.filename.clone(),
-            model_path: primary.rel_path.clone(),
-            started_at: now_secs(),
-        };
-        st.child = Some(child);
-        st.loaded = Some(Loaded {
-            info: info.clone(),
-            last_used_epoch: Arc::new(AtomicU64::new(now_secs().max(0) as u64)),
-        });
-        tracing::info!(group = group_id, port, ctx, fit = ?fit.tier, pid = ?pid, "model loaded");
-        Ok(info)
+        Err(last_err
+            .unwrap_or_else(|| anyhow!("no launch profile could start llama-server for {group_id}")))
     }
 
     async fn upstream(
@@ -569,4 +629,22 @@ fn log_tail(path: &std::path::Path) -> String {
 /// Stable API model id helper (for docs/tests).
 pub fn model_id_for(repo: &str) -> String {
     stable_id("mdl_", repo)
+}
+
+/// Read an optional numeric tuning environment variable (e.g. MEOWAI_STREAM_MIB).
+fn env_u32(key: &str) -> Option<u32> {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+}
+
+/// True when an opt-out flag is set to a falsy value (MEOWAI_STREAM=off).
+fn env_flag_disabled(key: &str) -> bool {
+    match std::env::var(key) {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no" | "disabled"
+        ),
+        Err(_) => false,
+    }
 }

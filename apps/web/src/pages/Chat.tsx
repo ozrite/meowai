@@ -4,7 +4,7 @@ import type { AppCtx } from "../App";
 import { CatLogo, Icon } from "../components/Icons";
 import { ConfirmDialog, FitPill, ProgressBar } from "../components/Ui";
 import { Markdown } from "../components/Markdown";
-import type { ChatMessage, ChatSession, ChatToolCall, ModelGroupView } from "../types";
+import type { ChatMessage, ChatSession, ChatToolCall, LoadedInfo, ModelGroupView } from "../types";
 import {
   appendMessages,
   createSession,
@@ -69,6 +69,13 @@ function modelDescription(m: ModelGroupView | undefined): string {
   if (m.quant) bits.push(m.quant);
   if (m.fit?.label) bits.push(m.fit.label);
   return bits.join(" · ");
+}
+
+/** Extra description shown while a model is live, highlighting the Stream engine. */
+function liveModeDescription(loaded: LoadedInfo | null | undefined, groupId: string | undefined): string | null {
+  if (!loaded || !groupId || loaded.groupId !== groupId || !loaded.streaming) return null;
+  const cache = loaded.cacheMib ? `${formatBytes(loaded.cacheMib * 1024 * 1024)} expert cache` : "MoE streaming";
+  return `${loaded.modeLabel ?? "MeowAI Stream"} · ${cache}`;
 }
 
 /** Live token estimate from streamed characters. */
@@ -823,14 +830,20 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                 </span>
                 <span className="model-select-desc">
                   {selected
-                    ? `${modelDescription(selected)}${liveLoaded?.groupId === selected.groupId ? ` · ${liveLoaded.contextSize.toLocaleString()} ctx` : ""}`
+                    ? [
+                        liveModeDescription(liveLoaded, selected.groupId),
+                        modelDescription(selected),
+                        liveLoaded?.groupId === selected.groupId ? `${liveLoaded.contextSize.toLocaleString()} ctx` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")
                     : "Pick a downloaded model or open the Model Hub"}
                 </span>
               </span>
               {selected ? (
                 liveLoaded?.groupId === selected.groupId ? (
-                  <span className="pill ok model-select-state">
-                    <span className="dot live" /> Live
+                  <span className="pill ok model-select-state" title={liveLoaded.modeLabel ?? "llama.cpp"}>
+                    <span className="dot live" /> {liveLoaded.streaming ? "Stream live" : "Live"}
                   </span>
                 ) : (
                   <span className="pill outline model-select-state">On demand</span>
@@ -857,6 +870,11 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                     <span className="row" style={{ gap: 6 }}>
                       <span className="dot live" />
                       <b className="small ellipsis">{(() => { const lv = models.find((x) => x.groupId === liveLoaded.groupId); return lv ? modelLabel(lv) : liveLoaded.displayName; })()}</b>
+                      {liveLoaded.streaming ? (
+                        <span className="pill accent tiny-pill" title={liveLoaded.modeLabel ?? "MeowAI Stream"}>
+                          {liveLoaded.modeLabel ?? "MeowAI Stream"}
+                        </span>
+                      ) : null}
                     </span>
                     <button className="btn ghost sm" onClick={() => void eject()} disabled={ejecting || busy} title="Unload from memory">
                       <Icon name="eject" size={13} /> {ejecting ? "Ejecting…" : "Eject"}
@@ -878,7 +896,9 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                           <span className="model-option-main">
                             <span className="model-option-name ellipsis">
                               {modelLabel(m)}
-                              {liveLoaded?.groupId === m.groupId ? <span className="pill ok tiny-pill">Live</span> : null}
+                              {liveLoaded?.groupId === m.groupId ? (
+                                <span className="pill ok tiny-pill">{liveLoaded.streaming ? "Stream" : "Live"}</span>
+                              ) : null}
                             </span>
                             <span className="model-option-sub ellipsis">
                               {[m.repoId, m.quant, m.totalBytes ? formatBytes(m.totalBytes) : null].filter(Boolean).join(" · ")}

@@ -106,6 +106,13 @@ export interface LoadedInfo {
   primaryFile: string;
   modelPath: string;
   startedAt: number;
+  /** "standard" (llama.cpp profile) or "stream" (MeowAI Stream MoE streaming engine). */
+  mode?: string;
+  modeLabel?: string;
+  /** True when the model is running through the disk-streaming MoE profile. */
+  streaming?: boolean;
+  /** Hot-expert MoE cache size in MiB when streaming. */
+  cacheMib?: number | null;
 }
 
 export interface DownloadProgress {

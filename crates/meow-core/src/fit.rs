@@ -314,7 +314,7 @@ pub fn estimate(input: FitInput<'_>) -> FitEstimate {
             max_context.min(4096),
             true,
             if is_moe {
-                "Exceeds usable memory. MoE experts must stream/offload via RAM + SSD; enable MoE cache fit. Expect much slower generation."
+                "Exceeds usable memory. MoE experts stream between RAM and SSD: MeowAI Stream keeps hot experts in a GPU-accessible MoE cache, reads cold experts + Engram tables on demand with direct I/O, and quantizes the KV cache. Expect slower generation than a fully resident model."
             } else {
                 "Exceeds usable memory. Weights will page from SSD; expect very slow generation."
             },

@@ -38,7 +38,7 @@ export function statusPillFor(overview: Overview | null, online = true): ReactNo
   if (!overview) return <StatusPill kind="warn">Connecting</StatusPill>;
   if (!online) return <StatusPill kind="bad">Daemon offline</StatusPill>;
   return overview.loaded ? (
-    <StatusPill kind="ok">Model live</StatusPill>
+    <StatusPill kind="ok">{overview.loaded.streaming ? "Stream live" : "Model live"}</StatusPill>
   ) : (
     <StatusPill kind="accent">Idle · ready</StatusPill>
   );
@@ -374,7 +374,13 @@ export function PulsePanel({ ctx, onClose }: { ctx: AppCtx; onClose: () => void 
       </div>
       <div className="pulse-row">
         <span className="k">Engine</span>
-        <span className="v mono">{o.llamaServer ? "llama.cpp" : "missing"}</span>
+        <span className="v mono">
+          {o.loaded?.streaming
+            ? `${o.loaded.modeLabel ?? "MeowAI Stream"}${o.loaded.cacheMib ? ` · ${(o.loaded.cacheMib / 1024).toFixed(1)} GB cache` : ""}`
+            : o.llamaServer
+              ? "llama.cpp"
+              : "missing"}
+        </span>
       </div>
       <div className="tiny muted" style={{ marginTop: 8 }}>
         Loaded <span className="mono">{prim}</span>. Everything runs on this machine; prompts never leave your network.

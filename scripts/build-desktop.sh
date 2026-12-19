@@ -59,6 +59,18 @@ mkdir -p "$RES_DIR/llama"
 cp -R "$LLAMA_SRC/." "$RES_DIR/llama/"
 ok "llama.cpp runtime staged: $RES_DIR/llama ($(du -sh "$RES_DIR/llama" | awk '{print $1}'))"
 
+# Stage the built web UI so the installed daemon serves the app itself
+# (Contents/Resources/web) instead of reaching into the source checkout.
+WEB_DIST="$ROOT/apps/web/dist"
+if [ ! -f "$WEB_DIST/index.html" ]; then
+  err "apps/web/dist is missing — the web build step above did not produce index.html"
+  exit 1
+fi
+rm -rf "$RES_DIR/web"
+mkdir -p "$RES_DIR/web"
+cp -R "$WEB_DIST/." "$RES_DIR/web/"
+ok "web UI staged: $RES_DIR/web ($(du -sh "$RES_DIR/web" | awk '{print $1}'))"
+
 info "Bundling desktop app with Tauri…"
 npm run tauri:build --workspace @meowai/desktop -- "$@"
 
