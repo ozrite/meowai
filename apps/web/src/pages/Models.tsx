@@ -8,24 +8,50 @@ import type {
   ModelGroupView,
 } from "../types";
 import { formatBytes, modelLabel, timeAgo, cx } from "../lib";
-import { ConfirmDialog, Empty, FitPill, Modal, SectionTitle, Skeleton, StatusPill } from "../components/Ui";
+import { ConfirmDialog, Empty, FitPill, Modal, ProgressBar, SectionTitle, Skeleton, StatusPill } from "../components/Ui";
 import type { AppCtx } from "../App";
 
 /** Fit tiers ordered best-first: prefer a quant that runs fast, then smaller. */
 const TIER_RANK: Record<string, number> = { great: 0, good: 0, offload: 1, too_big: 2 };
 
+// Within the same fit tier, prefer a balanced, reliable quant over the
+// smallest (ultra-low 2-bit quants of small models produce degraded text).
+const QUANT_PREF: [RegExp, number][] = [
+  [/(^|[-_])UD-Q4_K_XL/i, 0],
+  [/(^|[-_])Q4_K_M/i, 0],
+  [/(^|[-_])Q5_K_M/i, 1],
+  [/(^|[-_])Q4_K_S/i, 2],
+  [/(^|[-_])Q5_K_S/i, 3],
+  [/IQ4_XS/i, 3],
+  [/(^|[-_])UD-Q4_0/i, 4],
+  [/(^|[-_])Q3_K_L/i, 5],
+  [/(^|[-_])Q3_K_M/i, 6],
+  [/(^|[-_])Q3_K_S/i, 7],
+  [/IQ3_XS/i, 8],
+  [/IQ2_M/i, 9],
+  [/IQ2_XS/i, 10],
+  [/(^|[-_])Q2_K/i, 11],
+  [/IQ1_M/i, 20],
+];
+
+function quantRank(quant?: string | null): number {
+  if (!quant) return 15;
+  for (const [re, rank] of QUANT_PREF) if (re.test(quant)) return rank;
+  return 12;
+}
+
 /**
  * Pick the most useful default quant for this machine: anything already in
- * the library wins, otherwise the smallest quant that fits comfortably, then
- * offload-capable, then the smallest available.
+ * the library wins, otherwise the best-fitting tier with a balanced quant
+ * (Q4_K_M preferred), then smaller files.
  */
 function pickVariant(variants: HubVariant[], models: ModelGroupView[]): string | null {
   if (!variants.length) return null;
   const existing = variants.find((v) => models.some((m) => m.groupId === v.groupId));
   if (existing) return existing.key;
   const ranked = variants
-    .map((v, i) => ({ v, i, rank: TIER_RANK[v.fit.tier] ?? 2 }))
-    .sort((a, b) => a.rank - b.rank || a.v.totalBytes - b.v.totalBytes || a.i - b.i);
+    .map((v, i) => ({ v, i, rank: TIER_RANK[v.fit.tier] ?? 2, q: quantRank(v.quant) }))
+    .sort((a, b) => a.rank - b.rank || a.q - b.q || a.v.totalBytes - b.v.totalBytes || a.i - b.i);
   return ranked[0]?.v.key ?? variants[0].key;
 }
 
@@ -252,11 +278,11 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                               : "Downloading…"}
                         </span>
                         <span className="mono">
-                          {Math.floor(m.progress * 100)}% · {formatBytes(m.downloadedBytes)} / {formatBytes(m.totalBytes)}
+                          {formatBytes(m.downloadedBytes)} / {formatBytes(m.totalBytes)}
                         </span>
                       </div>
-                      <div className="progress-line">
-                        <span style={{ width: `${Math.max(2, Math.min(100, m.progress * 100))}%` }} />
+                      <div style={{ margin: "7px 0 10px" }}>
+                        <ProgressBar value={m.progress * 100} label={`${m.name} download progress`} />
                       </div>
                       {m.status === "downloading" || m.status === "verifying" ? (
                         <button
@@ -279,9 +305,14 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                   ) : (
                     <div style={{ marginTop: 10 }}>
                       {!m.ready ? (
-                        <div className="small" style={{ color: "var(--warn)", marginBottom: 4 }}>
-                          Download incomplete · {formatBytes(m.downloadedBytes)} of {formatBytes(m.totalBytes)} kept on disk
-                        </div>
+                        <>
+                          <div style={{ marginBottom: 7 }}>
+                            <ProgressBar value={m.progress * 100} label={`${m.name} download progress`} size="sm" />
+                          </div>
+                          <div className="small" style={{ color: "var(--warn)", marginBottom: 4 }}>
+                            Download incomplete · {formatBytes(m.downloadedBytes)} of {formatBytes(m.totalBytes)} kept on disk
+                          </div>
+                        </>
                       ) : null}
                       <p className="small muted" style={{ margin: 0 }}>
                         {STREAM_WARNING[m.fit.tier]}
@@ -314,14 +345,6 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                         }}
                       >
                         {busy === `load-${m.groupId}` ? "Loading…" : "Load model"}
-                      </button>
-                    ) : m.active ? (
-                      <button
-                        className="btn sm"
-                        disabled={isBusy}
-                        onClick={() => run(`dl-${m.groupId}`, () => api.download(m.repoId ?? "", m.variant ?? ""), "Download started.")}
-                      >
-                        Continue download
                       </button>
                     ) : null}
                     {!m.ready && !m.active ? (
@@ -585,6 +608,11 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                         {v.fit.detail}
                       </span>
                     </div>
+                    {g && !g.ready && g.totalBytes > 0 ? (
+                      <div style={{ marginTop: 7 }}>
+                        <ProgressBar value={g.progress * 100} label={`${v.label} download progress`} size="sm" />
+                      </div>
+                    ) : null}
                   </button>
                 );
               })}
@@ -666,9 +694,12 @@ function ActionForVariant({
     const downloading = existing.status === "downloading" || existing.status === "verifying";
     return (
       <>
-        <span className="small muted">
-          {Math.floor(existing.progress * 100)}% · {formatBytes(existing.downloadedBytes)} / {formatBytes(existing.totalBytes)}
-        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 210, flex: 1 }}>
+          <ProgressBar value={existing.progress * 100} label="Download progress" size="sm" />
+          <span className="small muted mono" style={{ whiteSpace: "nowrap" }}>
+            {formatBytes(existing.downloadedBytes)} / {formatBytes(existing.totalBytes)}
+          </span>
+        </div>
         {downloading ? (
           <button className="btn danger" disabled={disabled} onClick={() => onCancel(existing.groupId)}>
             Pause download

@@ -123,11 +123,11 @@ pub fn presets() -> Vec<HubPreset> {
             featured: true,
         },
         HubPreset {
-            id: "qwen35-08b".into(),
-            title: "Qwen3.5 0.8B — quick test".into(),
-            repo_id: "unsloth/Qwen3.5-0.8B-GGUF".into(),
-            blurb: "Tiny official-style quant build for smoke tests and low-power machines.".into(),
-            tags: vec!["starter".into(), "0.8B".into(), "gguf".into()],
+            id: "qwen35-9b-heretic".into(),
+            title: "Qwen3.5 9B UNCENSORED heretic".into(),
+            repo_id: "mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF".into(),
+            blurb: "Bigger sibling of the 4B heretic — noticeably stronger, still comfortable on a 16 GB machine at Q3_K_M/Q4_K_M.".into(),
+            tags: vec!["uncensored".into(), "9B".into(), "gguf".into()],
             featured: false,
         },
         HubPreset {

@@ -343,6 +343,82 @@ async fn bootstrap(
     })))
 }
 
+/// Live download progress for every group that is currently downloading or
+/// verifying, derived from the same ledger rows the Model Hub renders. The
+/// desktop shell and top bar use this for persistent progress indicators.
+fn download_progress_json(artifacts: &[Artifact]) -> Vec<Value> {
+    let mut groups: BTreeMap<String, Vec<&Artifact>> = BTreeMap::new();
+    for a in artifacts {
+        let gid = a
+            .group_id
+            .clone()
+            .unwrap_or_else(|| inventory::stable_id("mdl_", &format!("local::{}", a.rel_path)));
+        groups.entry(gid).or_default().push(a);
+    }
+    let mut out = Vec::new();
+    for (group_id, mut files) in groups {
+        files.sort_by(|a, b| a.group_order.cmp(&b.group_order).then_with(|| a.filename.cmp(&b.filename)));
+        let verifying = files.iter().any(|a| a.status == STATUS_VERIFYING);
+        let downloading = files.iter().any(|a| a.status == STATUS_DOWNLOADING);
+        if !verifying && !downloading {
+            continue;
+        }
+        let total: u64 = files.iter().map(|a| a.expected_bytes.unwrap_or(a.downloaded_bytes)).sum();
+        let done: u64 = files
+            .iter()
+            .map(|a| {
+                if a.status == STATUS_READY {
+                    a.expected_bytes.unwrap_or(a.downloaded_bytes)
+                } else {
+                    a.downloaded_bytes
+                }
+            })
+            .sum();
+        let primary = files[0];
+        let quant = primary
+            .variant
+            .as_deref()
+            .and_then(crate::gguf::quant_from_filename)
+            .or_else(|| crate::gguf::quant_from_filename(&primary.filename));
+        let (repo_id, variant, name) = if primary.kind == "model" {
+            let repo = primary.repo_id.clone();
+            let variant = primary.variant.clone();
+            let short = repo
+                .as_deref()
+                .and_then(|r| r.split('/').nth(1))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    primary
+                        .filename
+                        .trim_end_matches(".gguf")
+                        .trim_end_matches(".GGUF")
+                        .to_string()
+                });
+            let name = match variant.as_deref().filter(|v| !v.is_empty()) {
+                Some(v) => format!("{short} · {v}"),
+                None => short,
+            };
+            (repo, variant, name)
+        } else {
+            (primary.repo_id.clone(), primary.variant.clone(), primary.name.clone())
+        };
+        let progress = if total == 0 { 0.0 } else { (done as f64 / total as f64).clamp(0.0, 1.0) };
+        out.push(json!({
+            "groupId": group_id,
+            "name": name,
+            "repoId": repo_id,
+            "variant": variant,
+            "quant": quant,
+            "kind": primary.kind,
+            "status": if verifying { "verifying" } else { "downloading" },
+            "progress": progress,
+            "downloadedBytes": done,
+            "totalBytes": total,
+        }));
+    }
+    out
+}
+
 // ---- overview / hardware --------------------------------------------------
 
 async fn overview(State(state): State<AppState>) -> Json<Value> {
@@ -361,6 +437,7 @@ async fn overview(State(state): State<AppState>) -> Json<Value> {
         "stats": stats,
         "loaded": loaded,
         "activeDownloads": active,
+        "downloads": download_progress_json(&artifacts),
         "openaiBaseUrl": format!("http://{}/v1", state.config.bind),
         "license": "MIT",
         "llamaServer": crate::config::resolve_llama_server(&state.config).map(|p| p.display().to_string()),

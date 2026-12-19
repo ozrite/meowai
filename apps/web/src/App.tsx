@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CatLogo, Icon } from "./components/Icons";
-import { StatusPill } from "./components/Ui";
+import { ProgressBar, StatusPill } from "./components/Ui";
 import type { Overview } from "./types";
 import { api, apiBase, connectLocal, getKey, setApiBase, setKey, ApiError } from "./api";
 import { errText } from "./pages/Models";
 import { useLive } from "./live";
+import { formatBytes } from "./lib";
 import ChatPage from "./pages/Chat";
 import ModelsPage from "./pages/Models";
 import KeysPage from "./pages/Keys";
@@ -232,7 +233,13 @@ export function Topbar({
       <div className="topbar-right">
         {o?.activeDownloads.length ? (
           <button className="pill warn" title="Active downloads — open Model Hub" onClick={() => ctx.openModel()}>
-            <Icon name="download" size={12} /> {o.activeDownloads.length} downloading
+            <Icon name="download" size={12} />{" "}
+            {(() => {
+              const live = o.downloads ?? [];
+              const pct = live.length ? Math.round(Math.max(...live.map((d) => d.progress)) * 100) : null;
+              if (pct == null) return `${o.activeDownloads.length} downloading`;
+              return live.length > 1 ? `${live.length} downloading · ${pct}%` : `Downloading ${pct}%`;
+            })()}
           </button>
         ) : null}
         {statusPillFor(o, ctx.online)}
@@ -250,6 +257,36 @@ export function Topbar({
         </button>
       </div>
     </header>
+  );
+}
+
+/**
+ * Persistent strip under the top bar that shows every active download with a
+ * live progress bar, percentage, byte counters and a shortcut to the Model Hub.
+ * Visible on all pages so progress never hides behind navigation.
+ */
+export function DownloadShelf({ ctx }: { ctx: AppCtx }) {
+  const items = ctx.overview?.downloads ?? [];
+  if (!items.length) return null;
+  return (
+    <div className="download-shelf" aria-label="Active downloads">
+      {items.map((d) => (
+        <div className="download-shelf-row" key={d.groupId}>
+          <Icon name="download" size={14} />
+          <span className="dl-name ellipsis" title={d.name}>
+            {d.name}
+          </span>
+          <ProgressBar value={d.progress * 100} label={`${d.name} download progress`} />
+          <span className="dl-meta mono">
+            {d.status === "verifying" ? "Verifying…" : null}
+            {formatBytes(d.downloadedBytes)} / {formatBytes(d.totalBytes)}
+          </span>
+          <button className="btn ghost sm" onClick={() => ctx.openModel()} title="Open Model Hub">
+            View
+          </button>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -719,6 +756,7 @@ export default function App() {
           onMenu={() => setSidebarOpen((v) => !v)}
           onHelp={() => setHelpOpen(true)}
         />
+        <DownloadShelf ctx={ctx} />
         {!ctx.online ? (
           <div className="offline-banner" role="status">
             <Icon name="alert" size={14} />

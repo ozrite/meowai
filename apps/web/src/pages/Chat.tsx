@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { api, streamChat } from "../api";
 import type { AppCtx } from "../App";
 import { CatLogo, Icon } from "../components/Icons";
-import { ConfirmDialog, FitPill } from "../components/Ui";
+import { ConfirmDialog, FitPill, ProgressBar } from "../components/Ui";
 import { Markdown } from "../components/Markdown";
 import type { ChatMessage, ChatSession, ChatToolCall, ModelGroupView } from "../types";
 import {
@@ -127,8 +127,10 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
       setModels(res.models);
       const loadedId = ctx.overview?.loaded?.groupId;
       setModelId((prev) => {
-        if (prev && res.models.some((m) => m.groupId === prev && m.ready)) return prev;
+        // The live model always wins: loading another model in Model Hub or
+        // from another client should be reflected here immediately.
         if (loadedId && res.models.some((m) => m.groupId === loadedId && m.ready)) return loadedId;
+        if (prev && res.models.some((m) => m.groupId === prev && m.ready)) return prev;
         const first = res.models.find((m) => m.ready);
         return first?.groupId ?? prev;
       });
@@ -627,21 +629,31 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     const tokens = estTokens(live.textLen || (m.content.length + (m.reasoning?.length ?? 0)));
     const phase = live.phase || (m.reasoning && !m.content ? "Thinking…" : m.content ? "Writing reply…" : "Working…");
     const secs = live.pending && live.startedAt ? liveElapsed / 1000 : 0;
+    const budget = Math.max(1, settings.maxTokens);
+    const budgetPct = Math.min(100, (tokens / budget) * 100);
     return (
-      <div className="working" role="status" aria-live="polite">
-        <span className="spin working-spin">
-          <Icon name="refresh" size={14} />
-        </span>
-        <span className="working-phase">{phase}</span>
-        <span className="typing" aria-hidden="true">
-          <span />
-          <span />
-          <span />
-        </span>
-        <span className="working-stats mono">
-          {secs > 0 ? `${secs.toFixed(1)}s` : ""}
-          {tokens > 0 ? ` · ~${tokens} tok` : ""}
-        </span>
+      <div className="working-wrap">
+        <div className="working" role="status" aria-live="polite">
+          <span className="spin working-spin">
+            <Icon name="refresh" size={14} />
+          </span>
+          <span className="working-phase">{phase}</span>
+          <span className="typing" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+          </span>
+          <span className="working-stats mono">
+            {secs > 0 ? `${secs.toFixed(1)}s` : ""}
+            {tokens > 0 ? ` · ~${tokens} tok` : ""}
+          </span>
+        </div>
+        <div className="working-budget">
+          <ProgressBar value={budgetPct} label="Reply token budget used" size="sm" showPct={false} />
+          <span className="tiny muted mono">
+            ~{tokens} / {budget} tok
+          </span>
+        </div>
       </div>
     );
   };

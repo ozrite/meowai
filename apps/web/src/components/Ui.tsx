@@ -235,3 +235,40 @@ export function SectionTitle({
     </div>
   );
 }
+
+/**
+ * Accessible gradient progress bar with a sheen animation while work is in
+ * flight. `value` is a 0–100 percentage; the numeric label is rendered beside
+ * the track unless `showPct` is false (for compact contexts).
+ */
+export function ProgressBar({
+  value,
+  label,
+  size = "md",
+  showPct = true,
+}: {
+  value: number;
+  label?: string;
+  size?: "sm" | "md";
+  showPct?: boolean;
+}) {
+  const pct = Math.max(0, Math.min(100, Number.isFinite(value) ? value : 0));
+  return (
+    <div className={`progress ${size}`}>
+      <div
+        className="progress-track"
+        role="progressbar"
+        aria-label={label ?? "Progress"}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(pct)}
+      >
+        <span
+          className={`progress-fill${pct >= 100 ? " done" : ""}`}
+          style={{ width: `${pct <= 0 ? 0 : Math.max(3, pct)}%` }}
+        />
+      </div>
+      {showPct ? <span className="progress-pct mono">{Math.round(pct)}%</span> : null}
+    </div>
+  );
+}

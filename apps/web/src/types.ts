@@ -108,6 +108,19 @@ export interface LoadedInfo {
   startedAt: number;
 }
 
+export interface DownloadProgress {
+  groupId: string;
+  name: string;
+  repoId: string | null;
+  variant: string | null;
+  quant: string | null;
+  kind: string;
+  status: "downloading" | "verifying";
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+}
+
 export interface Overview {
   name: string;
   version: string;
@@ -118,6 +131,8 @@ export interface Overview {
   stats: InventoryStats;
   loaded: LoadedInfo | null;
   activeDownloads: string[];
+  /** Present on newer daemons; defaults to [] on older ones. */
+  downloads?: DownloadProgress[];
   openaiBaseUrl: string;
   license: string;
   llamaServer: string | null;
