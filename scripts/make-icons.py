@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "apps", "desktop", "src-tauri", "icons")
+WEB_PUBLIC = os.path.join(ROOT, "apps", "web", "public")
 S = 1024  # master size, drawn supersampled then downscaled
 
 
@@ -123,6 +124,11 @@ def main() -> None:
 
     for name, size in [("32x32.png", 32), ("128x128.png", 128), ("128x128@2x.png", 256), ("256x256.png", 256), ("512x512.png", 512)]:
         rounded(master, size).save(os.path.join(OUT, name))
+
+    # The web UI uses the same artwork for its brand mark and favicon, so the
+    # app icon, DMG icon and in-app logo can never drift apart.
+    os.makedirs(WEB_PUBLIC, exist_ok=True)
+    rounded(master, 256).save(os.path.join(WEB_PUBLIC, "logo.png"))
 
     # Windows .ico with common sizes
     ico_sizes = [16, 24, 32, 48, 64, 128, 256]

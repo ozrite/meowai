@@ -46,8 +46,8 @@ export function Sidebar({
   onToggleTheme,
   themeOpen,
   setThemeOpen,
-  mobileOpen,
-  setMobileOpen,
+  sidebarOpen,
+  setSidebarOpen,
 }: {
   page: Page;
   setPage: (p: Page) => void;
@@ -56,8 +56,8 @@ export function Sidebar({
   onToggleTheme: () => void;
   themeOpen: boolean;
   setThemeOpen: (v: boolean) => void;
-  mobileOpen: boolean;
-  setMobileOpen: (v: boolean) => void;
+  sidebarOpen: boolean;
+  setSidebarOpen: (v: boolean) => void;
 }) {
   const o = ctx.overview;
   const hw = o?.hardware;
@@ -74,7 +74,9 @@ export function Sidebar({
           className={`nav-item ${active ? "active" : ""}`}
           onClick={() => {
             setPage(p.id);
-            setMobileOpen(false);
+            // The sidebar is an overlay drawer on narrow viewports only;
+            // on desktop it stays open until the user collapses it.
+            if (window.innerWidth <= 820) setSidebarOpen(false);
           }}
         >
           <Icon name={p.icon} size={17} />
@@ -85,7 +87,7 @@ export function Sidebar({
     });
 
   return (
-    <aside className={`sidebar ${mobileOpen ? "open" : ""}`}>
+    <aside className={`sidebar ${sidebarOpen ? "open" : ""}`}>
       <div className="brand">
         <CatLogo size={36} />
         <div>
@@ -201,7 +203,12 @@ export function Topbar({
   const loaded = o?.loaded;
   return (
     <header className="topbar">
-      <button className="btn ghost icon menu-btn" onClick={onMenu} aria-label="Open navigation">
+      <button
+        className="btn ghost icon menu-btn"
+        onClick={onMenu}
+        aria-label="Toggle navigation"
+        title="Toggle sidebar"
+      >
         <Icon name="menu" />
       </button>
       <h1>{meta.title}</h1>
@@ -375,7 +382,7 @@ export default function App() {
     return saved === "light" ? "light" : "dark";
   });
   const [themeOpen, setThemeOpen] = useState(false);
-  const [mobileOpen, setMobileOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => window.innerWidth > 820);
   const [pulseOpen, setPulseOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [connected, setConnected] = useState<boolean>(() => !!getKey());
@@ -404,6 +411,15 @@ export default function App() {
     return () => window.removeEventListener("meowai-theme", sync);
   }, []);
 
+  // Keep the sidebar sensible across the drawer breakpoint: desktop starts
+  // open, narrow viewports start collapsed and use the hamburger to open it.
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 820px)");
+    const onChange = () => setSidebarOpen(!mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
   const toggleTheme = useCallback(() => {
     setMode((m) => (m === "dark" ? "light" : "dark"));
   }, []);
@@ -418,7 +434,7 @@ export default function App() {
 
   const openModel = useCallback((_groupId?: string) => {
     setPage("models");
-    setMobileOpen(false);
+    if (window.innerWidth <= 820) setSidebarOpen(false);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -485,7 +501,7 @@ export default function App() {
       } else if (e.key === "Escape") {
         setThemeOpen(false);
         setHelpOpen(false);
-        setMobileOpen(false);
+        if (window.innerWidth <= 820) setSidebarOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -613,7 +629,8 @@ export default function App() {
 
   const flush = page === "chat";
   return (
-    <div className="app">
+    <div className={`app${sidebarOpen ? "" : " sidebar-collapsed"}`}>
+      {sidebarOpen ? <div className="sidebar-scrim" onClick={() => setSidebarOpen(false)} aria-hidden="true" /> : null}
       <Sidebar
         page={page}
         setPage={setPage}
@@ -622,8 +639,8 @@ export default function App() {
         onToggleTheme={toggleTheme}
         themeOpen={themeOpen}
         setThemeOpen={setThemeOpen}
-        mobileOpen={mobileOpen}
-        setMobileOpen={setMobileOpen}
+        sidebarOpen={sidebarOpen}
+        setSidebarOpen={setSidebarOpen}
       />
       <div className="main">
         <Topbar
@@ -631,7 +648,7 @@ export default function App() {
           ctx={ctx}
           pulseOpen={pulseOpen}
           setPulseOpen={setPulseOpen}
-          onMenu={() => setMobileOpen(true)}
+          onMenu={() => setSidebarOpen((v) => !v)}
           onHelp={() => setHelpOpen(true)}
         />
         <div className={`content${flush ? " flush" : ""}`}>
