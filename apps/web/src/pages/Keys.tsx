@@ -199,29 +199,6 @@ for chunk in resp:
           title="Create a key"
           sub="Name it after the app that will use it, then pick the smallest set of scopes that does the job."
         />
-        {created ? (
-          <div className="key-reveal">
-            <div className="row between" style={{ gap: 10, marginBottom: 8 }}>
-              <b className="row" style={{ gap: 6 }}>
-                <Icon name="check" size={15} /> Key created — copy it now
-              </b>
-              <button className="btn ghost sm" onClick={() => setCreated(null)}>Dismiss</button>
-            </div>
-            <div className="codeblock" style={{ whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
-              <button
-                className="btn ghost sm copy"
-                onClick={async () => ctx.toast((await copyText(created.key)) ? "Key copied" : "Could not copy", "ok")}
-              >
-                <Icon name="copy" size={13} />
-              </button>
-              <code>{created.key}</code>
-            </div>
-            <div className="small muted" style={{ marginTop: 8 }}>
-              {created.notice || "This is the only time the full key is shown. It is stored hashed on disk."}
-            </div>
-          </div>
-        ) : null}
-
         <div className="card">
           <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
             <label className="field grow" style={{ minWidth: 220 }}>
@@ -258,7 +235,17 @@ for chunk in resp:
                     <input
                       type="checkbox"
                       checked={on}
-                      onChange={() => setSelected((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]))}
+                      onChange={() =>
+                        setSelected((prev) => {
+                          if (s === "admin") {
+                            // admin implies every scope; toggle the whole set together.
+                            return prev.includes("admin")
+                              ? prev.filter((x) => x !== "admin")
+                              : [...scopes];
+                          }
+                          return prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s];
+                        })
+                      }
                       style={{ accentColor: "var(--accent)" }}
                     />
                     <span className="grow">
@@ -294,18 +281,25 @@ for chunk in resp:
                     <b>{k.name}</b>
                     <span className="pill mono">{k.prefix}…</span>
                     {k.revoked ? <StatusPill kind="bad">Revoked</StatusPill> : <StatusPill kind="ok">Active</StatusPill>}
+                    {!k.revoked && k.name === "Desktop session" ? <span className="pill accent">This app</span> : null}
                   </div>
                   <div className="row" style={{ gap: 5, flexWrap: "wrap", marginTop: 6 }}>
                     {k.scopes.map((s) => (
                       <span className="pill" key={s}>{s}</span>
                     ))}
                   </div>
-                  <div className="tiny muted" style={{ marginTop: 6 }}>
-                    Created {formatDate(k.createdAt)} · {k.lastUsedAt ? `last used ${timeAgo(k.lastUsedAt)}` : "never used"}
+                    <div className="tiny muted" style={{ marginTop: 6 }}>
+                      Created {formatDate(k.createdAt)} · {k.lastUsedAt ? `last used ${timeAgo(k.lastUsedAt)}` : "never used"}
+                    </div>
+                    {!k.revoked && k.name === "Desktop session" ? (
+                      <div className="tiny muted" style={{ marginTop: 4, maxWidth: 330 }}>
+                        Used by this desktop UI, so it can’t be revoked here. Rotate it by deleting{" "}
+                        <span className="mono">run/local-api-key</span> and restarting MeowAI.
+                      </div>
+                    ) : null}
                   </div>
-                </div>
                 {!k.revoked ? (
-                  confirmId === k.id ? (
+                  k.name === "Desktop session" ? null : confirmId === k.id ? (
                     <div className="row" style={{ gap: 6 }}>
                       <button className="btn danger sm" disabled={busy} onClick={() => void revoke(k)}>Confirm revoke</button>
                       <button className="btn ghost sm" onClick={() => setConfirmId(null)}>Cancel</button>

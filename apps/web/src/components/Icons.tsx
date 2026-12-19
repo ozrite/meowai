@@ -33,7 +33,10 @@ type IconName =
   | "shield"
   | "wrench"
   | "edit"
-  | "external";
+  | "external"
+  | "sliders"
+  | "eject"
+  | "brain";
 
 const PATHS: Record<IconName, string> = {
   chat: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z",
@@ -70,6 +73,9 @@ const PATHS: Record<IconName, string> = {
   wrench: "M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18v3h3l6.3-6.3a4 4 0 0 0 5.4-5.4l-2.8 2.8-2.2-2.2 2.8-2.8z",
   edit: "M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z",
   external: "M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3",
+  sliders: "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6",
+  eject: "M5 17h14M12 5 4 15h16z",
+  brain: "M9.5 2A2.5 2.5 0 0 0 7 4.5v.6A3 3 0 0 0 4.5 8a3 3 0 0 0 .3 1.3A3 3 0 0 0 3 12a3 3 0 0 0 1.8 2.7 3 3 0 0 0 2.2 4.9 2.5 2.5 0 0 0 4.5-1.6V4.5A2.5 2.5 0 0 0 9.5 2zM14.5 2A2.5 2.5 0 0 1 17 4.5v.6A3 3 0 0 1 19.5 8a3 3 0 0 1-.3 1.3A3 3 0 0 1 21 12a3 3 0 0 1-1.8 2.7 3 3 0 0 1-2.2 4.9 2.5 2.5 0 0 1-4.5-1.6V4.5A2.5 2.5 0 0 1 14.5 2z",
 };
 
 export function Icon({

@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { CatLogo, Icon } from "./components/Icons";
 import { StatusPill } from "./components/Ui";
 import type { Overview } from "./types";
-import { api, connectLocal, getKey, setApiBase, setKey, ApiError } from "./api";
+import { api, apiBase, connectLocal, getKey, setApiBase, setKey, ApiError } from "./api";
 import { errText } from "./pages/Models";
+import { useLive } from "./live";
 import ChatPage from "./pages/Chat";
 import ModelsPage from "./pages/Models";
 import KeysPage from "./pages/Keys";
@@ -15,7 +16,10 @@ export interface AppCtx {
   overview: Overview | null;
   refresh: () => Promise<void>;
   toast: (msg: string, kind?: "ok" | "bad" | "info") => void;
+  /** `openModel(groupId?)`: with an id, select that model and open Chat; without, open Model Hub. */
   openModel: (groupId?: string) => void;
+  /** False while the daemon cannot be reached (last overview kept for display). */
+  online: boolean;
 }
 
 export type Page = "chat" | "models" | "keys" | "extensions" | "activity" | "settings";
@@ -29,8 +33,9 @@ const PAGES: { id: Page; label: string; icon: Parameters<typeof Icon>[0]["name"]
   { id: "settings", label: "Settings", icon: "settings", title: "Settings", group: "system" },
 ];
 
-export function statusPillFor(overview: Overview | null): ReactNode {
+export function statusPillFor(overview: Overview | null, online = true): ReactNode {
   if (!overview) return <StatusPill kind="warn">Connecting</StatusPill>;
+  if (!online) return <StatusPill kind="bad">Daemon offline</StatusPill>;
   return overview.loaded ? (
     <StatusPill kind="ok">Model live</StatusPill>
   ) : (
@@ -61,6 +66,15 @@ export function Sidebar({
 }) {
   const o = ctx.overview;
   const hw = o?.hardware;
+  const themeRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!themeOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (themeRef.current && !themeRef.current.contains(e.target as Node)) setThemeOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [themeOpen, setThemeOpen]);
   const ramUsed = hw ? Math.max(0, hw.totalRamBytes - hw.availableRamBytes) : 0;
   const ramPct = hw && hw.totalRamBytes ? Math.min(100, (ramUsed / hw.totalRamBytes) * 100) : 0;
   const diskPct = hw && hw.diskTotalBytes ? Math.min(100, ((hw.diskTotalBytes - hw.diskFreeBytes) / hw.diskTotalBytes) * 100) : 0;
@@ -139,8 +153,8 @@ export function Sidebar({
           <Icon name={mode === "dark" ? "sun" : "moon"} size={15} />
           {mode === "dark" ? "Light mode" : "Dark mode"}
         </button>
-        <div style={{ position: "relative" }}>
-          <button className="btn ghost sm icon" onClick={() => setThemeOpen(!themeOpen)} title="Accent theme" aria-label="Accent theme">
+        <div style={{ position: "relative" }} ref={themeRef}>
+          <button className="btn ghost sm icon" onClick={() => setThemeOpen(!themeOpen)} title="Accent theme" aria-label="Accent theme" aria-expanded={themeOpen}>
             <span className="theme-dot" style={{ background: "linear-gradient(135deg, var(--accent), var(--accent-2))" }} />
           </button>
           {themeOpen ? (
@@ -217,16 +231,20 @@ export function Topbar({
       </span>
       <div className="topbar-right">
         {o?.activeDownloads.length ? (
-          <button className="pill warn" title="Active downloads" onClick={() => ctx.openModel(o.activeDownloads[0])}>
+          <button className="pill warn" title="Active downloads — open Model Hub" onClick={() => ctx.openModel()}>
             <Icon name="download" size={12} /> {o.activeDownloads.length} downloading
           </button>
         ) : null}
-        {statusPillFor(o)}
-        {page === "chat" ? (
-          <button className={`btn ghost sm ${pulseOpen ? "active" : ""}`} onClick={() => setPulseOpen(!pulseOpen)} title="Resource monitor">
-            <Icon name="pulse" size={15} /> <span className="hide-sm">Pulse</span>
-          </button>
-        ) : null}
+        {statusPillFor(o, ctx.online)}
+        <button
+          className={`btn ghost sm ${pulseOpen ? "active" : ""}`}
+          onClick={() => setPulseOpen(!pulseOpen)}
+          title="Resource monitor"
+          aria-label="Resource monitor"
+          aria-pressed={pulseOpen}
+        >
+          <Icon name="pulse" size={15} /> <span className="hide-sm">Pulse</span>
+        </button>
         <button className="btn ghost sm icon" onClick={onHelp} title="About MeowAI" aria-label="About MeowAI">
           <Icon name="spark" size={16} />
         </button>
@@ -235,26 +253,19 @@ export function Topbar({
   );
 }
 
-export function PulsePanel({
-  ctx,
-  onClose,
-  elapsedMs,
-  tokPerSec,
-}: {
-  ctx: AppCtx;
-  onClose: () => void;
-  elapsedMs: number;
-  tokPerSec: number | null;
-}) {
+export function PulsePanel({ ctx, onClose }: { ctx: AppCtx; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const o = ctx.overview;
   const hw = o?.hardware;
   const loaded = o?.loaded;
-  const [tick, setTick] = useState(0);
+  const live = useLive();
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const t = setInterval(() => setTick((n) => n + 1), 1000);
-    return () => clearInterval(t);
-  }, []);
+    if (!live.pending) return;
+    setNow(Date.now());
+    const t = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(t);
+  }, [live.pending, live.startedAt]);
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node) && !(e.target as HTMLElement).closest(".topbar")) onClose();
@@ -262,8 +273,10 @@ export function PulsePanel({
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
   }, [onClose]);
-  void tick;
   if (!hw || !o) return null;
+  const elapsedMs = live.pending ? Math.max(0, now - live.startedAt) : 0;
+  const liveTokens = Math.round(live.textLen / 4);
+  const tokPerSec = live.pending && elapsedMs >= 700 ? liveTokens / (elapsedMs / 1000) : null;
   const gpu = hw.gpus[0];
   const prim = loaded ? `${loaded.groupId.slice(0, 12)}…` : "None";
   return (
@@ -306,11 +319,17 @@ export function PulsePanel({
       </div>
       <div className="pulse-row">
         <span className="k"><Icon name="refresh" size={13} /> Speed</span>
-        <span className="v mono">{tokPerSec ? `${tokPerSec.toFixed(1)} tok/s` : "idle"}</span>
+        <span className="v mono">
+          {live.pending
+            ? tokPerSec
+              ? `~${tokPerSec.toFixed(1)} tok/s`
+              : `${live.textLen.toLocaleString()} chars…`
+            : "idle"}
+        </span>
       </div>
       <div className="pulse-row">
-        <span className="k">Turn time</span>
-        <span className="v mono">{elapsedMs ? `${(elapsedMs / 1000).toFixed(1)} s` : "—"}</span>
+        <span className="k"><Icon name="spark" size={13} /> {live.pending ? live.phase || "Working" : "Turn time"}</span>
+        <span className="v mono">{live.pending ? `${(elapsedMs / 1000).toFixed(1)} s` : "—"}</span>
       </div>
       <div className="pulse-row">
         <span className="k">Port · PID</span>
@@ -386,6 +405,7 @@ export default function App() {
   const [pulseOpen, setPulseOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [connected, setConnected] = useState<boolean>(() => !!getKey());
+  const [online, setOnline] = useState(true);
   const [booted, setBooted] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
@@ -432,26 +452,50 @@ export default function App() {
     }, 4200);
   }, []);
 
-  const openModel = useCallback((_groupId?: string) => {
-    setPage("models");
+  const openModel = useCallback((groupId?: string) => {
+    if (groupId) {
+      try {
+        localStorage.setItem("meowai.selectedModel", groupId);
+      } catch {
+        /* private mode — Chat will still follow the loaded model */
+      }
+      window.dispatchEvent(new CustomEvent("meowai-model-select", { detail: groupId }));
+      setPage("chat");
+    } else {
+      setPage("models");
+    }
     if (window.innerWidth <= 820) setSidebarOpen(false);
   }, []);
 
-  const refresh = useCallback(async () => {
+  const onlineRef = useRef(true);
+  const refresh = useCallback(async (manual = false) => {
     try {
       const o = await api.overview();
       setOverview(o);
       setConnected(true);
+      setOnline(true);
+      if (manual && !onlineRef.current) toast("Reconnected to the MeowAI daemon.", "ok");
+      onlineRef.current = true;
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
         // The daemon no longer recognizes the stored key. The boot flow can
         // fetch a fresh local one; for remote instances the user reconnects.
         setConnected(false);
         setConnectError("The daemon did not accept the saved API key. Reconnect below.");
+      } else {
+        // Network error or 5xx: keep the last overview visible and flag it.
+        setOnline(false);
+        onlineRef.current = false;
+        if (manual) toast("Still offline — make sure the MeowAI daemon is running.", "bad");
       }
-      // Other errors (daemon restarting) keep the last overview visible.
     }
-  }, []);
+  }, [toast]);
+
+  // Reflect the current page in the tab / window title.
+  useEffect(() => {
+    const meta = PAGES.find((p) => p.id === page);
+    document.title = connected && meta ? `${meta.title} · MeowAI` : "MeowAI";
+  }, [page, connected]);
 
   // First connection: reuse an existing key or fetch the local desktop key.
   useEffect(() => {
@@ -464,6 +508,7 @@ export default function App() {
         if (cancelled) return;
         setOverview(o);
         setConnected(true);
+        setOnline(true);
         setConnectError(null);
       } catch (e) {
         if (cancelled) return;
@@ -501,6 +546,7 @@ export default function App() {
       } else if (e.key === "Escape") {
         setThemeOpen(false);
         setHelpOpen(false);
+        setPulseOpen(false);
         if (window.innerWidth <= 820) setSidebarOpen(false);
       }
     };
@@ -509,11 +555,14 @@ export default function App() {
   }, [toggleTheme]);
 
   const ctx: AppCtx = useMemo(
-    () => ({ overview, refresh, toast, openModel }),
-    [overview, refresh, toast, openModel],
+    () => ({ overview, refresh, toast, openModel, online }),
+    [overview, refresh, toast, openModel, online],
   );
 
   const connectLocalNow = async () => {
+    if (connecting) return;
+    const prevBase = apiBase();
+    const prevKey = getKey() ?? "";
     setConnecting(true);
     setConnectError(null);
     try {
@@ -522,7 +571,11 @@ export default function App() {
       const o = await api.overview();
       setOverview(o);
       setConnected(true);
+      setOnline(true);
     } catch (e) {
+      // Never leave a half-applied connection behind.
+      setApiBase(prevBase);
+      setKey(prevKey);
       setConnectError(errText(e));
     } finally {
       setConnecting(false);
@@ -530,10 +583,13 @@ export default function App() {
   };
 
   const connectManual = async () => {
+    if (connecting) return;
     if (!manualKey.trim()) {
       setConnectError("Paste an API key from the MeowAI instance you want to reach.");
       return;
     }
+    const prevBase = apiBase();
+    const prevKey = getKey() ?? "";
     setConnecting(true);
     setConnectError(null);
     try {
@@ -542,8 +598,13 @@ export default function App() {
       const o = await api.overview();
       setOverview(o);
       setConnected(true);
+      setOnline(true);
       setManualKey("");
+      setManualBase("");
     } catch (e) {
+      // Roll back so a typo never bricks the next launch.
+      setApiBase(prevBase);
+      setKey(prevKey);
       setConnectError(errText(e));
     } finally {
       setConnecting(false);
@@ -579,7 +640,14 @@ export default function App() {
               {connectError ? <div className="connect-error">{connectError}</div> : null}
 
               <div className="divider">or connect manually</div>
-              <div className="stack" style={{ display: "grid", gap: 8 }}>
+              <form
+                className="stack"
+                style={{ display: "grid", gap: 8 }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void connectManual();
+                }}
+              >
                 <label className="field">
                   API base URL
                   <input
@@ -603,10 +671,10 @@ export default function App() {
                     autoComplete="off"
                   />
                 </label>
-                <button className="btn" onClick={() => void connectManual()} disabled={connecting}>
-                  Connect
+                <button className="btn" type="submit" disabled={connecting || !manualKey.trim()}>
+                  {connecting ? "Connecting…" : "Connect"}
                 </button>
-              </div>
+              </form>
 
               <p className="tiny muted" style={{ marginTop: 14, marginBottom: 0 }}>
                 Local bootstrap is loopback-only. For a remote daemon, create a key on its API Keys page and allow the bind
@@ -651,6 +719,15 @@ export default function App() {
           onMenu={() => setSidebarOpen((v) => !v)}
           onHelp={() => setHelpOpen(true)}
         />
+        {!ctx.online ? (
+          <div className="offline-banner" role="status">
+            <Icon name="alert" size={14} />
+            <span>Lost connection to the MeowAI daemon — showing the last snapshot. Retrying automatically…</span>
+            <button className="btn sm" onClick={() => void refresh(true)}>
+              Retry now
+            </button>
+          </div>
+        ) : null}
         <div className={`content${flush ? " flush" : ""}`}>
           {page === "chat" ? <ChatPage ctx={ctx} /> : null}
           {page === "models" ? <ModelsPage ctx={ctx} /> : null}
@@ -661,9 +738,7 @@ export default function App() {
         </div>
       </div>
 
-      {pulseOpen && page === "chat" ? (
-        <PulsePanel ctx={ctx} onClose={() => setPulseOpen(false)} elapsedMs={0} tokPerSec={null} />
-      ) : null}
+      {pulseOpen ? <PulsePanel ctx={ctx} onClose={() => setPulseOpen(false)} /> : null}
       {helpOpen ? <HelpModal ctx={ctx} onClose={() => setHelpOpen(false)} /> : null}
 
       <div className="toast-wrap">

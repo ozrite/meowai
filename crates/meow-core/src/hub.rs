@@ -875,6 +875,19 @@ pub fn build_model_detail(
             fit: est,
         });
     }
+    // Drop sub-folder duplicates of a root-level variant (e.g. recompute-*/gguf/...).
+    let root_keys: std::collections::BTreeSet<String> = variants
+        .iter()
+        .filter(|v| !v.key.contains('/'))
+        .map(|v| v.key.clone())
+        .collect();
+    variants.retain(|v| {
+        if !v.key.contains('/') {
+            return true;
+        }
+        let base = v.key.rsplit('/').next().unwrap_or(&v.key);
+        !root_keys.contains(base)
+    });
     variants.sort_by(|a, b| {
         a.total_bytes
             .cmp(&b.total_bytes)
@@ -987,6 +1000,11 @@ fn is_runnable_gguf(filename: &str) -> bool {
         return false;
     }
     let base = lower.rsplit('/').next().unwrap_or(&lower);
+    // LoRA adapters are shipped as .gguf too, but they are add-ons rather than
+    // standalone chat models. Never offer them as a downloadable variant.
+    if base.contains("lora") || base.contains("adapter") {
+        return false;
+    }
     // Vision projectors are companions, not standalone chat models.
     !(base.contains("mmproj") || base.contains("projector") || base.starts_with("consolidated"))
 }
@@ -1126,6 +1144,8 @@ mod tests {
                 {"rfilename": "model-Q4_K_M-00001-of-00002.gguf", "size": 100, "lfs": {"sha256": "aa"}},
                 {"rfilename": "model-Q4_K_M-00002-of-00002.gguf", "size": 200},
                 {"rfilename": "mmproj-F16.gguf", "size": 50},
+                {"rfilename": "model-Repair-LoRA.gguf", "size": 5},
+                {"rfilename": "recompute/Qwen-LoRA.gguf", "size": 7},
                 {"rfilename": "README.md", "size": 5}
             ]
         });

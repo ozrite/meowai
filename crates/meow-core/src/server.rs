@@ -868,6 +868,11 @@ async fn revoke_key(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     require_admin(&auth)?;
+    if state.keys.is_desktop_session(&id) {
+        return Err(ApiError::bad(
+            "This is the desktop session key used by this app, so it cannot be revoked from here. To rotate it, delete run/local-api-key and restart MeowAI.",
+        ));
+    }
     let revoked = state.keys.revoke(&id).map_err(ApiError::internal)?;
     if !revoked {
         return Err(ApiError::not_found("API key not found or already revoked"));

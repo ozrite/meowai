@@ -13,18 +13,27 @@ export default function ActivityPage({ ctx }: { ctx: AppCtx }) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [lastRepair, setLastRepair] = useState<string | null>(null);
+  const [pollError, setPollError] = useState<string | null>(null);
+  const { toast } = ctx;
 
-  const refresh = useCallback(async () => {
-    try {
-      const [d, inv] = await Promise.all([api.doctor(), api.inventory()]);
-      setDoctor(d);
-      setInventory(inv);
-    } catch (e) {
-      ctx.toast(errText(e), "bad");
-    } finally {
-      setLoading(false);
-    }
-  }, [ctx]);
+  const refresh = useCallback(
+    async (opts: { manual?: boolean } = {}) => {
+      try {
+        const [d, inv] = await Promise.all([api.doctor(), api.inventory()]);
+        setDoctor(d);
+        setInventory(inv);
+        setPollError(null);
+      } catch (e) {
+        // Polling failures stay quiet in the page (inline notice + Retry)
+        // instead of firing a toast every few seconds.
+        setPollError(errText(e));
+        if (opts.manual) toast(errText(e), "bad");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [toast],
+  );
 
   useEffect(() => {
     void refresh();
@@ -41,11 +50,11 @@ export default function ActivityPage({ ctx }: { ctx: AppCtx }) {
       setLastRepair(
         `Reconciled ledger · removed ${res.removedOrphanPartials} orphan partial file${res.removedOrphanPartials === 1 ? "" : "s"} · resumed ${res.resume.length} download${res.resume.length === 1 ? "" : "s"}`,
       );
-      ctx.toast("Repair complete. Storage is reconciled.", "ok");
+      toast("Repair complete. Storage is reconciled.", "ok");
       await refresh();
       await ctx.refresh();
     } catch (e) {
-      ctx.toast(errText(e), "bad");
+      toast(errText(e), "bad");
     } finally {
       setBusy(false);
     }
@@ -67,7 +76,7 @@ export default function ActivityPage({ ctx }: { ctx: AppCtx }) {
           </p>
         </div>
         <div className="actions">
-          <button className="btn ghost sm" onClick={() => void refresh()} disabled={busy}>
+          <button className="btn ghost sm" onClick={() => void refresh({ manual: true })} disabled={busy}>
             <Icon name="refresh" size={14} /> Refresh
           </button>
           <button className="btn primary sm" onClick={() => void repair()} disabled={busy}>
@@ -75,6 +84,18 @@ export default function ActivityPage({ ctx }: { ctx: AppCtx }) {
           </button>
         </div>
       </div>
+
+      {pollError ? (
+        <div className="offline-banner" role="alert" style={{ marginBottom: 14 }}>
+          <Icon name="alert" size={15} />
+          <span className="grow">
+            Could not reach the daemon: {pollError}. {doctor || inventory ? "Showing the last known snapshot." : "No snapshot yet."}
+          </span>
+          <button className="btn sm" onClick={() => void refresh({ manual: true })} disabled={busy}>
+            <Icon name="refresh" size={13} /> Retry
+          </button>
+        </div>
+      ) : null}
 
       {lastRepair ? (
         <div className="pill ok" style={{ marginBottom: 14, whiteSpace: "normal" }}>

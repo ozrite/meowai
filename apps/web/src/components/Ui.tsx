@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Icon } from "./Icons";
 import type { FitEstimate } from "../types";
 
@@ -91,6 +91,7 @@ export function Modal({
   onClose,
   children,
   wide = false,
+  narrow = false,
   footer,
 }: {
   title: ReactNode;
@@ -98,11 +99,50 @@ export function Modal({
   onClose: () => void;
   children: ReactNode;
   wide?: boolean;
+  narrow?: boolean;
   footer?: ReactNode;
 }) {
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const boxRef = useRef<HTMLDivElement>(null);
+
+  // Escape closes the top-most dialog; focus moves into the dialog so keyboard
+  // users start inside it instead of behind the backdrop.
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        closeRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    const t = window.setTimeout(() => {
+      const el = boxRef.current;
+      if (el && !el.contains(document.activeElement)) el.focus();
+    }, 0);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.clearTimeout(t);
+      if (prev && typeof prev.focus === "function" && document.contains(prev)) prev.focus();
+    };
+  }, []);
+
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={`modal${wide ? " wide" : ""}`} role="dialog" aria-modal="true">
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={boxRef}
+        className={`modal${wide ? " wide" : ""}${narrow ? " narrow" : ""}`}
+        role="dialog"
+        aria-modal="true"
+        tabIndex={-1}
+      >
         <div className="modal-head">
           <div style={{ minWidth: 0 }}>
             <h3>{title}</h3>
@@ -120,6 +160,57 @@ export function Modal({
         {footer ? <div className="modal-foot">{footer}</div> : null}
       </div>
     </div>
+  );
+}
+
+/**
+ * In-app replacement for window.confirm (which blocks the Tauri webview and
+ * cannot be styled). Escape and backdrop cancel; the confirm button supports a
+ * busy label so destructive actions do not double-fire.
+ */
+export function ConfirmDialog({
+  title,
+  body,
+  confirmLabel = "Confirm",
+  cancelLabel = "Cancel",
+  danger = false,
+  busy = false,
+  onCancel,
+  onConfirm,
+}: {
+  title: ReactNode;
+  body?: ReactNode;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  busy?: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Modal
+      narrow
+      title={title}
+      onClose={() => {
+        if (!busy) onCancel();
+      }}
+      footer={
+        <>
+          <button className="btn ghost" onClick={onCancel} disabled={busy}>
+            {cancelLabel}
+          </button>
+          <button className={`btn${danger ? " danger" : " primary"}`} onClick={onConfirm} disabled={busy} autoFocus>
+            {busy ? "Working…" : confirmLabel}
+          </button>
+        </>
+      }
+    >
+      {body ? (
+        <p className="small" style={{ margin: 0, color: "var(--text-2)", lineHeight: 1.55 }}>
+          {body}
+        </p>
+      ) : null}
+    </Modal>
   );
 }
 

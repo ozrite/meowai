@@ -313,10 +313,17 @@ export interface ChatMessage {
   toolCalls?: ChatToolCall[];
   assistantToolCalls?: unknown[];
   pending?: boolean;
+  stopped?: boolean;
   error?: string;
   model?: string;
   createdAt: number;
-  stats?: { promptTokens?: number; completionTokens?: number; durationMs?: number; tokPerSec?: number };
+  stats?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    durationMs?: number;
+    tokPerSec?: number;
+    firstTokenMs?: number;
+  };
   attachments?: { name: string; mime: string; dataUrl: string }[];
 }
 

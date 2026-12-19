@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../api";
 import type {
   HubModelDetail,
@@ -7,9 +7,27 @@ import type {
   HubVariant,
   ModelGroupView,
 } from "../types";
-import { formatBytes, timeAgo, cx } from "../lib";
-import { Empty, FitPill, Modal, SectionTitle, Skeleton, StatusPill } from "../components/Ui";
+import { formatBytes, modelLabel, timeAgo, cx } from "../lib";
+import { ConfirmDialog, Empty, FitPill, Modal, SectionTitle, Skeleton, StatusPill } from "../components/Ui";
 import type { AppCtx } from "../App";
+
+/** Fit tiers ordered best-first: prefer a quant that runs fast, then smaller. */
+const TIER_RANK: Record<string, number> = { great: 0, good: 0, offload: 1, too_big: 2 };
+
+/**
+ * Pick the most useful default quant for this machine: anything already in
+ * the library wins, otherwise the smallest quant that fits comfortably, then
+ * offload-capable, then the smallest available.
+ */
+function pickVariant(variants: HubVariant[], models: ModelGroupView[]): string | null {
+  if (!variants.length) return null;
+  const existing = variants.find((v) => models.some((m) => m.groupId === v.groupId));
+  if (existing) return existing.key;
+  const ranked = variants
+    .map((v, i) => ({ v, i, rank: TIER_RANK[v.fit.tier] ?? 2 }))
+    .sort((a, b) => a.rank - b.rank || a.v.totalBytes - b.v.totalBytes || a.i - b.i);
+  return ranked[0]?.v.key ?? variants[0].key;
+}
 
 const STREAM_WARNING: Record<string, string> = {
   great: "Fits comfortably. Loads fast and leaves headroom for your other work.",
@@ -42,11 +60,31 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [confirmDelete, setConfirmDelete] = useState<ModelGroupView | null>(null);
+  const [speeds, setSpeeds] = useState<Record<string, number>>({});
+  const samplesRef = useRef<Record<string, { bytes: number; at: number }>>({});
+  const speedsRef = useRef<Record<string, number>>({});
+  const modelsRef = useRef<ModelGroupView[]>([]);
 
   const refresh = useCallback(async () => {
     try {
       const res = await api.models();
+      modelsRef.current = res.models;
       setModels(res.models);
+      // Estimate live download speed from consecutive poll samples.
+      const now = performance.now();
+      const next: Record<string, number> = {};
+      for (const m of res.models) {
+        const prev = samplesRef.current[m.groupId];
+        if (m.active && prev && now > prev.at && m.downloadedBytes >= prev.bytes) {
+          const instant = ((m.downloadedBytes - prev.bytes) / (now - prev.at)) * 1000;
+          // Smooth with the previous estimate so small poll jitter doesn't flicker.
+          next[m.groupId] = speedsRef.current[m.groupId] ? speedsRef.current[m.groupId] * 0.45 + instant * 0.55 : instant;
+        }
+        samplesRef.current[m.groupId] = { bytes: m.downloadedBytes, at: now };
+      }
+      speedsRef.current = next;
+      setSpeeds(next);
     } catch (e) {
       // Keep the last good view; transient daemon start-up errors are common.
       console.warn("models refresh failed", e);
@@ -100,13 +138,20 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
     try {
       const d = await api.hubModel(repoId, force);
       setDetail(d);
-      setSelectedKey(d.variants[0]?.key ?? null);
+      setSelectedKey(pickVariant(d.variants, modelsRef.current));
     } catch (e) {
       ctx.toast(errText(e), "bad");
     } finally {
       setDetailLoading(null);
     }
   };
+
+  const orderedVariants: HubVariant[] = useMemo(() => {
+    if (!detail) return [];
+    const selected = detail.variants.find((v) => v.key === selectedKey);
+    if (!selected) return detail.variants;
+    return [selected, ...detail.variants.filter((v) => v.key !== selected.key)];
+  }, [detail, selectedKey]);
 
   const selectedVariant: HubVariant | undefined = useMemo(
     () => detail?.variants.find((v) => v.key === selectedKey) ?? detail?.variants[0],
@@ -166,7 +211,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                   <div className="row between" style={{ alignItems: "flex-start", gap: 10 }}>
                     <div className="grow" style={{ minWidth: 0 }}>
                       <h3 className="ellipsis" title={m.repoId ?? undefined}>
-                        {m.name}
+                        {modelLabel(m)}
                       </h3>
                       <div className="small muted ellipsis" title={`${m.repoId ?? "local"} · ${m.variant ?? m.primaryFile ?? ""}`}>
                         {m.repoId ?? m.primaryFile ?? "Local file"}
@@ -200,11 +245,11 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                     <div style={{ marginTop: 12 }}>
                       <div className="row between small">
                         <span className="muted">
-                          {m.status === "downloading" || m.status === "verifying"
-                            ? m.status === "verifying"
-                              ? "Verifying checksum…"
-                              : "Downloading…"
-                            : "Partial download"}
+                          {m.status === "verifying"
+                            ? "Verifying checksum…"
+                            : speeds[m.groupId]
+                              ? `Downloading · ${formatBytes(speeds[m.groupId])}/s`
+                              : "Downloading…"}
                         </span>
                         <span className="mono">
                           {Math.floor(m.progress * 100)}% · {formatBytes(m.downloadedBytes)} / {formatBytes(m.totalBytes)}
@@ -232,9 +277,16 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                       )}
                     </div>
                   ) : (
-                    <p className="small muted" style={{ margin: "10px 0 0" }}>
-                      {STREAM_WARNING[m.fit.tier]}
-                    </p>
+                    <div style={{ marginTop: 10 }}>
+                      {!m.ready ? (
+                        <div className="small" style={{ color: "var(--warn)", marginBottom: 4 }}>
+                          Download incomplete · {formatBytes(m.downloadedBytes)} of {formatBytes(m.totalBytes)} kept on disk
+                        </div>
+                      ) : null}
+                      <p className="small muted" style={{ margin: 0 }}>
+                        {STREAM_WARNING[m.fit.tier]}
+                      </p>
+                    </div>
                   )}
 
                   {m.fit.tier !== "great" && m.ready ? (
@@ -261,7 +313,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                           run(`load-${m.groupId}`, () => api.load(m.groupId), `${m.name} is ready to chat.`);
                         }}
                       >
-                        Load model
+                        {busy === `load-${m.groupId}` ? "Loading…" : "Load model"}
                       </button>
                     ) : m.active ? (
                       <button
@@ -270,6 +322,15 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                         onClick={() => run(`dl-${m.groupId}`, () => api.download(m.repoId ?? "", m.variant ?? ""), "Download started.")}
                       >
                         Continue download
+                      </button>
+                    ) : null}
+                    {!m.ready && !m.active ? (
+                      <button
+                        className="btn primary sm"
+                        disabled={isBusy}
+                        onClick={() => run(`resume-${m.groupId}`, () => api.resumeModel(m.groupId), "Resuming from where it stopped.")}
+                      >
+                        Resume download
                       </button>
                     ) : null}
                     {m.ready && !m.loaded ? (
@@ -287,11 +348,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                       className="btn ghost sm danger"
                       disabled={isBusy || m.loaded}
                       title={m.loaded ? "Unload the model before deleting it" : "Delete this model from the MeowAI home"}
-                      onClick={() => {
-                        if (window.confirm(`Delete ${m.name}? Its ${m.files.length} file(s) and ${formatBytes(m.downloadedBytes)} of data will be removed from the MeowAI home.`)) {
-                          run(`del-${m.groupId}`, () => api.deleteModel(m.groupId), "Model deleted and ledger reconciled.");
-                        }
-                      }}
+                      onClick={() => setConfirmDelete(m)}
                     >
                       Delete
                     </button>
@@ -501,7 +558,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
             <Empty title="No GGUF files found" hint="This repo may not contain GGUF models, or its files are still processing on the Hub. Try another repo." />
           ) : (
             <div style={{ display: "grid", gap: 8 }}>
-              {detail.variants.map((v) => {
+              {orderedVariants.map((v) => {
                 const g = findGroup(models, v.groupId);
                 const active = v.key === selectedVariant?.key;
                 return (
@@ -547,6 +604,27 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
           <div className="toast info">Reading repository file list from Hugging Face…</div>
         </div>
       ) : null}
+
+      {confirmDelete ? (
+        <ConfirmDialog
+          title={`Delete ${confirmDelete.name}?`}
+          body={
+            <>
+              This removes the local model files from <span className="mono">{ctx.overview?.home ?? "your MeowAI home"}</span> and
+              marks the ledger entry deleted. You can download it again from the Hub at any time.
+            </>
+          }
+          confirmLabel="Delete model"
+          danger
+          busy={busy !== null}
+          onCancel={() => setConfirmDelete(null)}
+          onConfirm={() => {
+            const g = confirmDelete;
+            setConfirmDelete(null);
+            void run(`del-${g.groupId}`, () => api.deleteModel(g.groupId), "Model deleted and ledger reconciled.");
+          }}
+        />
+      ) : null}
     </>
   );
 }
@@ -584,7 +662,7 @@ function ActionForVariant({
       </>
     );
   }
-  if (existing?.active) {
+  if (existing && !existing.ready && existing.totalBytes > 0) {
     const downloading = existing.status === "downloading" || existing.status === "verifying";
     return (
       <>

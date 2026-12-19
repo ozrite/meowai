@@ -152,6 +152,18 @@ impl KeyManager {
         self.db.revoke_key(id)
     }
 
+    /// True when `id` is the desktop session key the local UI relies on.
+    /// Revoking it would lock the app out of its own daemon.
+    pub fn is_desktop_session(&self, id: &str) -> bool {
+        let path = self.config.local_key_path();
+        if let Ok(existing) = fs::read_to_string(path) {
+            if let Ok(Some(info)) = self.authenticate(existing.trim()) {
+                return info.key_id == id;
+            }
+        }
+        false
+    }
+
     /// Verify a bearer token and return its identity.
     pub fn authenticate(&self, token: &str) -> Result<Option<AuthInfo>> {
         let token = token.trim();

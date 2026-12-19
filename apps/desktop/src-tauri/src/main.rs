@@ -188,12 +188,28 @@ fn spawn_daemon() -> Option<Child> {
             return None;
         }
     };
+    let home = meowai_home();
     let mut cmd = Command::new(&bin);
     cmd.arg("serve")
         .env("MEOWAI_BIND", &addr)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .env("MEOWAI_HOME", &home)
+        .stdin(Stdio::null());
+    // Keep daemon logs in the single MeowAI home so problems are diagnosable.
+    let log_path = home.join("logs").join("meowd.log");
+    let _ = fs::create_dir_all(log_path.parent().unwrap_or(Path::new(".")));
+    match fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        Ok(file) => match file.try_clone() {
+            Ok(err_file) => {
+                cmd.stdout(Stdio::from(file)).stderr(Stdio::from(err_file));
+            }
+            Err(_) => {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        },
+        Err(_) => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
     if std::env::var_os("MEOWAI_LLAMA_SERVER").is_none() {
         if let Some(llama) = find_bundled_llama().and_then(|l| ensure_home_runtime(&l)) {
             cmd.env("MEOWAI_LLAMA_SERVER", llama);
@@ -220,6 +236,20 @@ fn spawn_daemon() -> Option<Child> {
 fn stop_daemon(daemon: &Daemon) {
     if let Ok(mut guard) = daemon.0.lock() {
         if let Some(mut child) = guard.take() {
+            // Ask the daemon to shut down gracefully so it unloads llama-server
+            // and leaves no orphan process behind; escalate if it does not exit.
+            #[cfg(unix)]
+            {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &child.id().to_string()])
+                    .status();
+                for _ in 0..50 {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }

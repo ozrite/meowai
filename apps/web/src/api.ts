@@ -135,6 +135,16 @@ export interface StreamHandlers {
   onDone: () => void;
 }
 
+export interface StreamOptions {
+  /** Hard cap for the reply so a rambling model can never hang the UI. */
+  maxTokens?: number;
+  temperature?: number;
+  /** Enables Qwen3/3.5-style reasoning when the chat template supports it. */
+  thinking?: boolean;
+  /** Optional system prompt prepended to the request only. */
+  system?: string;
+}
+
 /**
  * Streams an OpenAI-compatible chat completion. Parses both `reasoning_content`
  * and `reasoning` (llama.cpp / DeepSeek-style) fields, plus tool call deltas.
@@ -144,15 +154,18 @@ export async function streamChat(
   messages: ChatMessage[],
   signal: AbortSignal,
   handlers: StreamHandlers,
+  options: StreamOptions = {},
 ): Promise<void> {
   const token = getKey();
-  const wire = messages
-    .filter((m) => !m.error && (m.role === 'user' || m.role === 'assistant' || m.role === 'system'))
+  const wire: Record<string, unknown>[] = messages
+    .filter((m) => !m.error && !m.pending && (m.role === 'user' || m.role === 'assistant' || m.role === 'system'))
     .map((m) => {
       const base: Record<string, unknown> = { role: m.role, content: m.content };
       if (m.assistantToolCalls?.length) base.tool_calls = m.assistantToolCalls;
       return base;
     });
+  const system = options.system?.trim();
+  if (system) wire.unshift({ role: 'system', content: system });
 
   const res = await fetch(`${apiBase()}/v1/chat/completions`, {
     method: 'POST',
@@ -161,7 +174,15 @@ export async function streamChat(
       'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
-    body: JSON.stringify({ model, messages: wire, stream: true, stream_options: { include_usage: true } }),
+    body: JSON.stringify({
+      model,
+      messages: wire,
+      stream: true,
+      stream_options: { include_usage: true },
+      temperature: options.temperature ?? 0.7,
+      max_tokens: options.maxTokens ?? 1024,
+      chat_template_kwargs: { enable_thinking: options.thinking ?? false },
+    }),
   });
   if (!res.ok) throw new ApiError(res.status, await extractError(res));
   if (!res.body) throw new Error('Streaming is not supported by this browser.');

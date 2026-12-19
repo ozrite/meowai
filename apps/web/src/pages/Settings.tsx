@@ -33,15 +33,16 @@ export default function SettingsPage({ ctx }: { ctx: AppCtx }) {
   const [token, setToken] = useState<string>("");
   const [busy, setBusy] = useState(false);
 
+  const toast = ctx.toast;
   const load = useCallback(async () => {
     try {
       setSettings(await api.settings());
     } catch (e) {
-      ctx.toast(errText(e), "bad");
+      toast(errText(e), "bad");
     } finally {
       setLoading(false);
     }
-  }, [ctx]);
+  }, [toast]);
 
   useEffect(() => {
     void load();
@@ -77,14 +78,22 @@ export default function SettingsPage({ ctx }: { ctx: AppCtx }) {
 
   const saveConnection = async () => {
     setBusy(true);
+    // Validate the candidate connection before persisting it. A bad URL or key
+    // must never strand the app on the Connect screen.
+    const prevBase = apiBase();
+    const prevKey = getKey() ?? "";
     try {
       setApiBase(base);
       if (token.trim()) setKey(token.trim());
-      ctx.toast("Connection updated. Refreshing…", "ok");
+      await api.overview();
+      toast("Connection updated.", "ok");
+      setToken("");
       await ctx.refresh();
       await load();
     } catch (e) {
-      ctx.toast(errText(e), "bad");
+      setApiBase(prevBase);
+      setKey(prevKey);
+      toast(`Could not connect: ${errText(e)}`, "bad");
     } finally {
       setBusy(false);
     }
@@ -92,16 +101,18 @@ export default function SettingsPage({ ctx }: { ctx: AppCtx }) {
 
   const useLocal = async () => {
     setBusy(true);
+    const prevBase = apiBase();
     try {
       setApiBase("");
       await connectLocal();
       setBase("");
       setToken("");
-      ctx.toast("Connected to the local daemon with a fresh desktop key.", "ok");
+      toast("Connected to the local daemon with a fresh desktop key.", "ok");
       await ctx.refresh();
       await load();
     } catch (e) {
-      ctx.toast(errText(e), "bad");
+      setApiBase(prevBase);
+      toast(errText(e), "bad");
     } finally {
       setBusy(false);
     }
@@ -206,7 +217,7 @@ export default function SettingsPage({ ctx }: { ctx: AppCtx }) {
 
           <div className="row" style={{ gap: 8, marginTop: 14 }}>
             <button className="btn primary" onClick={() => void saveConnection()} disabled={busy}>
-              <Icon name="check" size={14} /> Apply connection
+              <Icon name="check" size={14} /> {busy ? "Connecting…" : "Apply connection"}
             </button>
             <button className="btn" onClick={() => void useLocal()} disabled={busy}>
               <Icon name="shield" size={14} /> Use local daemon

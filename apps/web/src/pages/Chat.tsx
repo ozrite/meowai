@@ -1,84 +1,139 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, api, streamChat } from "../api";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { api, streamChat } from "../api";
 import type { AppCtx } from "../App";
 import { CatLogo, Icon } from "../components/Icons";
+import { ConfirmDialog, FitPill } from "../components/Ui";
 import { Markdown } from "../components/Markdown";
-import type { ChatMessage, ChatSession, ModelGroupView } from "../types";
-import { copyText, cx, formatBytes, formatDuration, uid } from "../lib";
+import type { ChatMessage, ChatSession, ChatToolCall, ModelGroupView } from "../types";
+import {
+  appendMessages,
+  createSession,
+  deleteSession,
+  dropFromMessage,
+  getInflight,
+  patchMessage,
+  renameSession,
+  setActiveSession,
+  setInflight,
+  useChatStore,
+} from "../chatStore";
+import { setLive, useLive } from "../live";
+import { modelLabel } from "../lib";
+import { copyText, cx, formatBytes, formatDuration } from "../lib";
+import { errText } from "./Models";
 
-const SESSIONS_KEY = "meowai.sessions.v1";
-const ACTIVE_KEY = "meowai.activeSession";
 const MODEL_KEY = "meowai.selectedModel";
+const SETTINGS_KEY = "meowai.chatSettings";
 
-const STARTERS = [
-  { label: "Explain a hard idea simply", prompt: "Explain how sparse mixture-of-experts models can run on a laptop with limited memory, in plain language." },
-  { label: "Write some code", prompt: "Write a small, production-quality Python function that retries an HTTP request with exponential backoff and jitter. Include brief notes." },
-  { label: "Plan a project", prompt: "Help me plan a focused one-week project to learn local LLM inference. Give a practical day-by-day outline." },
-  { label: "Think it through", prompt: "A café sells two drinks: a large one costs $4.20 and a small one costs $2.80. In one morning it sells 73 drinks for $252.00. How many of each did it sell? Show your reasoning." },
-];
+interface ChatSettings {
+  temperature: number;
+  maxTokens: number;
+  system: string;
+  thinking: boolean;
+}
 
-function loadSessions(): ChatSession[] {
+const DEFAULT_SETTINGS: ChatSettings = { temperature: 0.7, maxTokens: 1024, system: "", thinking: false };
+
+function loadSettings(): ChatSettings {
   try {
-    const raw = localStorage.getItem(SESSIONS_KEY);
-    const parsed = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (s): s is ChatSession => s && typeof s.id === "string" && Array.isArray(s.messages),
-    );
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const p = JSON.parse(raw) as Partial<ChatSettings>;
+    return {
+      temperature: typeof p.temperature === "number" && p.temperature >= 0 && p.temperature <= 2 ? p.temperature : 0.7,
+      maxTokens: typeof p.maxTokens === "number" && p.maxTokens >= 32 && p.maxTokens <= 32768 ? Math.round(p.maxTokens) : 1024,
+      system: typeof p.system === "string" ? p.system.slice(0, 8000) : "",
+      thinking: p.thinking === true,
+    };
   } catch {
-    return [];
+    return DEFAULT_SETTINGS;
   }
 }
 
-function newSession(): ChatSession {
-  const now = Date.now();
-  return { id: uid("chat"), title: "New chat", createdAt: now, updatedAt: now, messages: [] };
+const STARTERS = [
+  { icon: "spark", label: "Explain a hard idea simply", prompt: "Explain how sparse mixture-of-experts models can run on a laptop with limited memory, in plain language." },
+  { icon: "extensions", label: "Write some code", prompt: "Write a small, production-quality Python function that retries an HTTP request with exponential backoff and jitter. Include brief notes." },
+  { icon: "models", label: "Plan a project", prompt: "Help me plan a focused one-week project to learn local LLM inference. Give a practical day-by-day outline." },
+  { icon: "brain", label: "Think it through", prompt: "A café sells two drinks: a large one costs $4.20 and a small one costs $2.80. In one morning it sells 73 drinks for $252.00. How many of each did it sell? Show your reasoning." },
+] as const;
+
+function titleFrom(text: string): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return "New chat";
+  return clean.length > 48 ? `${clean.slice(0, 47).trimEnd()}…` : clean;
 }
 
-function wireMessages(messages: ChatMessage[]): ChatMessage[] {
-  return messages.filter((m) => !m.error && !m.pending && (m.role === "user" || m.role === "assistant") && m.content.trim());
+function modelDescription(m: ModelGroupView | undefined): string {
+  if (!m) return "No model selected";
+  const bits = ["GGUF"];
+  if (m.quant) bits.push(m.quant);
+  if (m.fit?.label) bits.push(m.fit.label);
+  return bits.join(" · ");
+}
+
+/** Live token estimate from streamed characters. */
+function estTokens(len: number): number {
+  return Math.round(len / 4);
 }
 
 export default function ChatPage({ ctx }: { ctx: AppCtx }) {
-  const [sessions, setSessions] = useState<ChatSession[]>(loadSessions);
-  const [activeId, setActiveId] = useState<string>(() => localStorage.getItem(ACTIVE_KEY) ?? "");
+  const { sessions, activeId, inflight } = useChatStore();
+  const live = useLive();
+
   const [models, setModels] = useState<ModelGroupView[]>([]);
   const [modelId, setModelId] = useState<string>(() => localStorage.getItem(MODEL_KEY) ?? "");
   const [modelMenu, setModelMenu] = useState(false);
+  const [modelQuery, setModelQuery] = useState("");
+  const [ejecting, setEjecting] = useState(false);
+  const [settings, setSettings] = useState<ChatSettings>(loadSettings);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [input, setInput] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [phase, setPhase] = useState("");
-  const [elapsedMs, setElapsedMs] = useState(0);
-  const [tokPerSec, setTokPerSec] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState<ChatSession | null>(null);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
-  const abortRef = useRef<AbortController | null>(null);
-  const startRef = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const menuWrapRef = useRef<HTMLDivElement>(null);
+  const settingsWrapRef = useRef<HTMLDivElement>(null);
+  const renameRef = useRef<HTMLInputElement>(null);
 
-  const active = useMemo(
-    () => sessions.find((s) => s.id === activeId) ?? sessions[0],
+  const active: ChatSession | undefined = useMemo(
+    () => sessions.find((s) => s.id === activeId),
     [sessions, activeId],
   );
   const readyModels = useMemo(() => models.filter((m) => m.ready), [models]);
   const selected = useMemo(() => models.find((m) => m.groupId === modelId), [models, modelId]);
-  const liveLoaded = ctx.overview?.loaded?.groupId;
+  const liveLoaded = ctx.overview?.loaded;
+  const busy = !!inflight;
+  const streamingHere = !!inflight && inflight.sid === active?.id;
+
+  const orderedSessions = useMemo(
+    () => [...sessions].sort((a, b) => b.updatedAt - a.updatedAt),
+    [sessions],
+  );
+  const visibleSessions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return orderedSessions;
+    return orderedSessions.filter((s) => s.title.toLowerCase().includes(q));
+  }, [orderedSessions, query]);
 
   const loadModels = useCallback(async () => {
     try {
       const res = await api.models();
       setModels(res.models);
-      const loaded = ctx.overview?.loaded?.groupId;
+      const loadedId = ctx.overview?.loaded?.groupId;
       setModelId((prev) => {
         if (prev && res.models.some((m) => m.groupId === prev && m.ready)) return prev;
-        if (loaded && res.models.some((m) => m.groupId === loaded && m.ready)) return loaded;
+        if (loadedId && res.models.some((m) => m.groupId === loadedId && m.ready)) return loadedId;
         const first = res.models.find((m) => m.ready);
         return first?.groupId ?? prev;
       });
     } catch {
-      /* transient; overview poll will keep the app alive */
+      /* transient; the overview poll keeps the connection state */
     }
   }, [ctx.overview?.loaded?.groupId]);
 
@@ -88,547 +143,996 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     return () => window.clearInterval(t);
   }, [loadModels]);
 
+  // "Open in chat" from the Model Hub selects a model through this event.
   useEffect(() => {
-    // Follow a model loaded from another view if nothing was selected yet.
-    if (liveLoaded && !models.some((m) => m.groupId === modelId && m.ready)) {
-      setModelId(liveLoaded);
-    }
-  }, [liveLoaded, modelId, models]);
-
-  useEffect(() => {
-    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
-  }, [sessions]);
-
-  useEffect(() => {
-    if (active) localStorage.setItem(ACTIVE_KEY, active.id);
-    else localStorage.removeItem(ACTIVE_KEY);
-  }, [active]);
+    const onPick = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (typeof detail === "string" && detail) {
+        setModelId(detail);
+        localStorage.setItem(MODEL_KEY, detail);
+        setModelMenu(false);
+      }
+    };
+    window.addEventListener("meowai-model-select", onPick);
+    return () => window.removeEventListener("meowai-model-select", onPick);
+  }, []);
 
   useEffect(() => {
     if (modelId) localStorage.setItem(MODEL_KEY, modelId);
   }, [modelId]);
 
   useEffect(() => {
-    if (!busy) return;
-    const t = window.setInterval(() => setElapsedMs(Date.now() - startRef.current), 150);
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    } catch {
+      /* ignore quota errors */
+    }
+  }, [settings]);
+
+  // Live counters while a reply is streaming.
+  useEffect(() => {
+    if (!live.pending) return;
+    const t = window.setInterval(() => setNowTick(Date.now()), 250);
     return () => window.clearInterval(t);
-  }, [busy]);
+  }, [live.pending]);
 
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [active?.messages, active?.id, input, phase]);
+  }, [active?.messages, active?.id, streamingHere, live.pending]);
 
   useEffect(() => {
-    if (!modelMenu) return;
+    if (!renamingId) return;
+    const focus = () => {
+      renameRef.current?.focus();
+      renameRef.current?.select();
+    };
+    focus();
+    // Some webviews (Tauri/WKWebView) attach the value after paint; retry
+    // once on the next frame and once after the click settles.
+    const raf = window.requestAnimationFrame(focus);
+    const timer = window.setTimeout(focus, 40);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [renamingId]);
+
+  // Dismiss popovers on outside click.
+  useEffect(() => {
+    if (!modelMenu && !settingsOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setModelMenu(false);
+      const t = e.target as Node;
+      if (modelMenu && menuWrapRef.current && !menuWrapRef.current.contains(t)) setModelMenu(false);
+      if (settingsOpen && settingsWrapRef.current && !settingsWrapRef.current.contains(t)) setSettingsOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setModelMenu(false);
+        setSettingsOpen(false);
+        setRenamingId(null);
+      }
     };
     document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [modelMenu]);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [modelMenu, settingsOpen]);
 
-  const startNewChat = () => {
-    if (busy) return;
-    const fresh = newSession();
-    setSessions((prev) => [fresh, ...prev]);
-    setActiveId(fresh.id);
-    setNotice(null);
-    setTokPerSec(null);
-    setElapsedMs(0);
-    setInput("");
-    window.setTimeout(() => taRef.current?.focus(), 30);
+  const autoGrow = (el: HTMLTextAreaElement) => {
+    el.style.height = "auto";
+    el.style.height = `${Math.min(180, el.scrollHeight)}px`;
   };
 
-  const removeSession = (id: string) => {
-    if (busy && active?.id === id) return;
-    setSessions((prev) => {
-      const next = prev.filter((s) => s.id !== id);
-      if (activeId === id) setActiveId(next[0]?.id ?? "");
-      return next;
-    });
+  const pickModel = (id: string) => {
+    setModelId(id);
+    localStorage.setItem(MODEL_KEY, id);
+    setModelMenu(false);
+  };
+
+  const eject = async () => {
+    setEjecting(true);
+    try {
+      await api.unload();
+      ctx.toast("Model unloaded — memory freed.", "ok");
+      void ctx.refresh();
+    } catch (e) {
+      ctx.toast(errText(e), "bad");
+    } finally {
+      setEjecting(false);
+    }
   };
 
   const stop = () => {
-    abortRef.current?.abort();
+    getInflight()?.abort.abort();
   };
 
-  const send = async (preset?: string) => {
-    if (busy) return;
+  /**
+   * Runs a completion for an already-appended pending assistant message.
+   * `wire` is the full message list to send (ends with the user's message).
+   */
+  const runCompletion = useCallback(
+    async (sid: string, assistantId: string, wire: ChatMessage[], targetModelId: string, cfg: ChatSettings) => {
+      const abort = new AbortController();
+      setInflight({ sid, assistantId, abort });
+      const metaName =
+        (() => { const m = models.find((x) => x.groupId === targetModelId); return m ? modelLabel(m) : ctx.overview?.loaded?.displayName ?? "local model"; })();
+      let phase = "Preparing…";
+      const baseStarted = Date.now();
+      setLive({ pending: true, phase, startedAt: baseStarted, modelId: targetModelId, textLen: 0 });
+      setNowTick(baseStarted);
+      setNotice(null);
+
+      let content = "";
+      let reasoning = "";
+      const toolCalls: ChatToolCall[] = [];
+      let firstTokenMs: number | null = null;
+      let promptTokens: number | undefined;
+      let completionTokens: number | undefined;
+      let loadMs = 0;
+      let genStart = baseStarted;
+      let flushTimer: number | null = null;
+      let dirty = false;
+      let finished = false;
+
+      const setPhase = (p: string) => {
+        if (p === phase) return;
+        phase = p;
+        setLive({ phase: p });
+      };
+
+      const cancelFlush = () => {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        dirty = false;
+      };
+
+      const snapshot = (pending: boolean) => ({
+        content,
+        reasoning: reasoning || undefined,
+        toolCalls: toolCalls.length ? [...toolCalls] : undefined,
+        pending,
+      });
+
+      const flush = (persist = false) => {
+        cancelFlush();
+        // A timer that fires after the stream resolved must never resurrect
+        // `pending: true` on a finished message.
+        if (finished) return;
+        patchMessage(sid, assistantId, (m) => ({ ...m, ...snapshot(true) }), { persist });
+      };
+
+      const flushSoon = () => {
+        dirty = true;
+        if (flushTimer !== null) return;
+        flushTimer = window.setTimeout(() => {
+          flushTimer = null;
+          if (dirty) flush(false);
+        }, 60);
+      };
+
+      try {
+        // Load on demand. The daemon unloads any previous model itself.
+        if (ctx.overview?.loaded?.groupId !== targetModelId) {
+          setPhase("Loading model…");
+          const t0 = Date.now();
+          await api.load(targetModelId);
+          loadMs = Date.now() - t0;
+          void ctx.refresh();
+        }
+        genStart = Date.now();
+        setPhase(cfg.thinking ? "Thinking…" : "Waiting for the model…");
+
+        await streamChat(
+          targetModelId,
+          wire,
+          abort.signal,
+          {
+            onReasoning: (t) => {
+              if (firstTokenMs === null) firstTokenMs = Date.now() - genStart;
+              reasoning += t;
+              setPhase(reasoning && content ? "Writing reply…" : "Thinking…");
+              setLive({ textLen: content.length + reasoning.length });
+              flushSoon();
+            },
+            onDelta: (t) => {
+              if (firstTokenMs === null) firstTokenMs = Date.now() - genStart;
+              content += t;
+              setPhase("Writing reply…");
+              setLive({ textLen: content.length + reasoning.length });
+              flushSoon();
+            },
+            onToolCall: (name, args) => {
+              toolCalls.push({ name, arguments: args });
+              flushSoon();
+            },
+            onUsage: (u) => {
+              if (typeof u.promptTokens === "number") promptTokens = u.promptTokens;
+              if (typeof u.completionTokens === "number") completionTokens = u.completionTokens;
+            },
+            onDone: () => undefined,
+          },
+          {
+            maxTokens: cfg.maxTokens,
+            temperature: cfg.temperature,
+            thinking: cfg.thinking,
+            system: cfg.system,
+          },
+        );
+
+        cancelFlush();
+        finished = true;
+        const durationMs = Math.max(0, Date.now() - genStart);
+        const estOut = completionTokens ?? estTokens(content.length + reasoning.length);
+        if (completionTokens === undefined && estOut > 0) completionTokens = estOut;
+        const tokPerSec = durationMs > 0 && estOut > 0 ? estOut / (durationMs / 1000) : undefined;
+
+        patchMessage(
+          sid,
+          assistantId,
+          (m) => ({
+            ...m,
+            ...snapshot(false),
+            pending: false,
+            model: metaName,
+            stats: {
+              promptTokens,
+              completionTokens,
+              durationMs: durationMs + loadMs,
+              tokPerSec,
+              firstTokenMs: firstTokenMs ?? undefined,
+            },
+          }),
+          { persist: true },
+        );
+      } catch (e) {
+        if (flushTimer !== null) window.clearTimeout(flushTimer);
+        if (abort.signal.aborted) {
+          // Keep whatever streamed in before the Stop was pressed.
+          patchMessage(sid, assistantId, (m) => ({
+            ...m,
+            ...snapshot(false),
+            pending: false,
+            stopped: true,
+            model: metaName,
+          }));
+        } else {
+          const msg = errText(e);
+          patchMessage(sid, assistantId, (m) => ({
+            ...m,
+            ...snapshot(false),
+            pending: false,
+            error: msg,
+            model: metaName,
+          }));
+          ctx.toast(`No reply: ${msg}`, "bad");
+        }
+      } finally {
+        setInflight(null);
+        setLive({ pending: false, phase: "", textLen: 0 });
+        void ctx.refresh();
+      }
+    },
+    [ctx, models],
+  );
+
+  const send = (preset?: string) => {
+    if (getInflight()) return;
     const text = (preset ?? input).trim();
-    if (!text) return;
+    if (!text) {
+      setNotice("Type a message first.");
+      taRef.current?.focus();
+      return;
+    }
     if (!modelId || !selected) {
-      ctx.toast("Pick a ready model first — opening the Model Hub.", "info");
-      ctx.openModel();
+      ctx.toast(readyModels.length ? "Pick a model in the selector above the chat." : "Download a model first — opening the Model Hub.", readyModels.length ? "info" : "info");
+      if (!readyModels.length) ctx.openModel();
       return;
     }
     if (!selected.ready) {
-      ctx.toast("That model is not downloaded yet.", "bad");
-      ctx.openModel(selected.groupId);
+      ctx.toast("That model isn't fully downloaded yet — opening the Model Hub.", "info");
+      ctx.openModel();
       return;
     }
+    setNotice(null);
+
+    let session = active;
+    if (!session) session = createSession(titleFrom(text));
+    if (session.messages.length === 0) renameSession(session.id, titleFrom(text));
 
     const now = Date.now();
-    let session = active;
-    if (!session) {
-      session = newSession();
-      setSessions((prev) => [session as ChatSession, ...prev]);
-      setActiveId(session.id);
-    }
-    const sid = session.id;
-    const history = wireMessages(session.messages);
-    const userMsg: ChatMessage = { id: uid("m"), role: "user", content: text, createdAt: now };
-    const assistantId = uid("m");
+    const userMsg: ChatMessage = { id: `u_${now}_${Math.random().toString(36).slice(2, 7)}`, role: "user", content: text, createdAt: now };
+    const assistantId = `a_${now}_${Math.random().toString(36).slice(2, 7)}`;
     const assistantMsg: ChatMessage = {
       id: assistantId,
       role: "assistant",
       content: "",
       pending: true,
-      model: selected.name,
-      createdAt: now + 1,
+      model: modelLabel(selected),
+      createdAt: now,
     };
-
-    setSessions((prev) => {
-      const exists = prev.some((s) => s.id === sid);
-      if (!exists) {
-        return [
-          { ...session!, title: text.slice(0, 48), messages: [userMsg, assistantMsg], updatedAt: now },
-          ...prev,
-        ];
-      }
-      return prev.map((s) =>
-        s.id === sid
-          ? {
-              ...s,
-              title: s.messages.length === 0 ? text.slice(0, 48) : s.title,
-              messages: [...s.messages, userMsg, assistantMsg],
-              updatedAt: now,
-            }
-          : s,
-      );
-    });
+    const wire = [...session.messages, userMsg];
+    appendMessages(session.id, [userMsg, assistantMsg]);
     setInput("");
     if (taRef.current) taRef.current.style.height = "auto";
-    setNotice(null);
-    setBusy(true);
-    setPhase("Preparing…");
-    setTokPerSec(null);
-    setElapsedMs(0);
-    startRef.current = Date.now();
+    void runCompletion(session.id, assistantId, wire, modelId, settings);
+    window.setTimeout(() => taRef.current?.focus(), 0);
+  };
 
-    const controller = new AbortController();
-    abortRef.current = controller;
-    let usage: { promptTokens?: number; completionTokens?: number } = {};
-
-    const patchAssistant = (fn: (m: ChatMessage) => ChatMessage) => {
-      setSessions((prev) =>
-        prev.map((s) =>
-          s.id === sid
-            ? { ...s, updatedAt: Date.now(), messages: s.messages.map((m) => (m.id === assistantId ? fn(m) : m)) }
-            : s,
-        ),
-      );
-    };
-
-    try {
-      if (ctx.overview?.loaded?.groupId !== modelId) {
-        setPhase("Loading model into memory…");
-        await api.load(modelId);
-        void ctx.refresh();
-        void loadModels();
-      }
-      if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
-      setPhase("Generating…");
-      await streamChat(modelId, [...history, userMsg], controller.signal, {
-        onDelta: (delta) =>
-          patchAssistant((m) => ({ ...m, content: m.content + delta, pending: true })),
-        onReasoning: (delta) =>
-          patchAssistant((m) => ({ ...m, reasoning: (m.reasoning ?? "") + delta, pending: true })),
-        onToolCall: (name, args) =>
-          patchAssistant((m) => {
-            const calls = [...(m.toolCalls ?? [])];
-            const last = calls[calls.length - 1];
-            if (last && last.name === name && name) last.arguments += args;
-            else calls.push({ name: name || "tool", arguments: args });
-            return { ...m, toolCalls: calls, pending: true };
-          }),
-        onUsage: (u) => {
-          usage = u;
-          patchAssistant((m) => ({ ...m, stats: { ...m.stats, ...u } }));
-        },
-        onDone: () => undefined,
-      });
-      const durationMs = Date.now() - startRef.current;
-      const completion = usage.completionTokens;
-      const speed = completion && durationMs > 0 ? completion / (durationMs / 1000) : null;
-      setTokPerSec(speed);
-      patchAssistant((m) => ({
-        ...m,
-        pending: false,
-        stats: {
-          promptTokens: usage.promptTokens ?? m.stats?.promptTokens,
-          completionTokens: completion ?? m.stats?.completionTokens,
-          durationMs,
-          tokPerSec: speed ?? undefined,
-        },
-      }));
-      const chars = (active?.messages ?? []).length;
-      void chars;
-    } catch (err) {
-      const aborted = controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError");
-      if (aborted) {
-        patchAssistant((m) => ({
-          ...m,
-          pending: false,
-          content: m.content || "_Stopped before any output._",
-          stats: { ...m.stats, durationMs: Date.now() - startRef.current },
-        }));
-      } else {
-        const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
-        patchAssistant((m) => ({
-          ...m,
-          pending: false,
-          error: msg,
-          content: m.content || "_The model did not produce a reply._",
-          stats: { ...m.stats, durationMs: Date.now() - startRef.current },
-        }));
-        ctx.toast(msg, "bad");
-      }
-    } finally {
-      abortRef.current = null;
-      setBusy(false);
-      setPhase("");
-      void ctx.refresh();
+  const regenerate = (m: ChatMessage) => {
+    if (getInflight() || !active) return;
+    if (!modelId || !selected?.ready) {
+      ctx.toast("Select a ready model first.", "info");
+      return;
     }
+    const msgs = active.messages;
+    const idx = msgs.findIndex((x) => x.id === m.id);
+    if (idx < 0) return;
+    // Find the user message that prompted this assistant reply.
+    let userIdx = -1;
+    for (let i = idx - 1; i >= 0; i--) {
+      if (msgs[i].role === "user") {
+        userIdx = i;
+        break;
+      }
+    }
+    if (userIdx < 0) return;
+    const wire = msgs.slice(0, userIdx + 1);
+    const now = Date.now();
+    const assistantId = `a_${now}_${Math.random().toString(36).slice(2, 7)}`;
+    dropFromMessage(active.id, m.id);
+    appendMessages(active.id, [{ id: assistantId, role: "assistant", content: "", pending: true, model: modelLabel(selected), createdAt: now }]);
+    void runCompletion(active.id, assistantId, wire, modelId, settings);
   };
 
-  const autoGrow = () => {
-    const ta = taRef.current;
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(ta.scrollHeight, 190)}px`;
+  const startNewChat = () => {
+    if (active && active.messages.length === 0) {
+      taRef.current?.focus();
+      return;
+    }
+    createSession();
+    window.setTimeout(() => taRef.current?.focus(), 0);
   };
 
-  const livePct = Math.min(100, (elapsedMs / 30000) * 100);
-  void livePct;
+  const selectSession = (id: string) => {
+    if (renamingId) return;
+    setActiveSession(id);
+  };
+
+  const removeSession = (s: ChatSession) => {
+    if (getInflight()?.sid === s.id) {
+      ctx.toast("Stop the reply before deleting this chat.", "info");
+      return;
+    }
+    setConfirmRemove(s);
+  };
+
+  const confirmRemoveSession = () => {
+    const s = confirmRemove;
+    if (!s) return;
+    setConfirmRemove(null);
+    deleteSession(s.id);
+    ctx.toast(s.messages.length ? "Chat deleted." : "Empty chat removed.", "ok");
+  };
+
+  const commitRename = (id: string) => {
+    const clean = draftTitle.replace(/\s+/g, " ").trim();
+    if (clean) renameSession(id, clean);
+    setRenamingId(null);
+    setDraftTitle("");
+  };
+
+  const beginRename = (s: ChatSession) => {
+    setRenamingId(s.id);
+    setDraftTitle(s.title);
+  };
+
+  const copyMsg = async (m: ChatMessage) => {
+    const ok = await copyText(m.content);
+    ctx.toast(ok ? "Copied to clipboard." : "Clipboard unavailable — select the text to copy.", ok ? "ok" : "info");
+  };
+
+  // ---- model selector popover content ------------------------------------
+  const menuModels = useMemo(() => {
+    const q = modelQuery.trim().toLowerCase();
+    const list = [...models].sort((a, b) => Number(b.ready) - Number(a.ready));
+    if (!q) return list;
+    return list.filter(
+      (m) => m.name.toLowerCase().includes(q) || (m.repoId ?? "").toLowerCase().includes(q) || (m.quant ?? "").toLowerCase().includes(q),
+    );
+  }, [models, modelQuery]);
+
+  const liveElapsed = Math.max(0, nowTick - live.startedAt);
+  const showWelcome = !active || active.messages.length === 0;
+
+  // ---- render helpers -----------------------------------------------------
+  const renderSession = (s: ChatSession) => {
+    const isActive = active?.id === s.id;
+    const isStreaming = inflight?.sid === s.id;
+    const renaming = renamingId === s.id;
+    return (
+      <div key={s.id} className={cx("session-item", isActive && "active", renaming && "renaming")}>
+        {renaming ? (
+          <input
+            ref={renameRef}
+            className="session-rename"
+            value={draftTitle}
+            maxLength={80}
+            autoFocus
+            aria-label="Chat name"
+            onChange={(e) => setDraftTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                commitRename(s.id);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setRenamingId(null);
+              }
+            }}
+            onBlur={() => commitRename(s.id)}
+          />
+        ) : (
+          <>
+            <button
+              className="session-open"
+              onClick={() => selectSession(s.id)}
+              onDoubleClick={() => beginRename(s)}
+              title={`${s.title} · double-click to rename`}
+            >
+              <span className="session-ico">
+                {isStreaming ? <span className="spin"><Icon name="refresh" size={13} /></span> : <Icon name="chat" size={14} />}
+              </span>
+              <span className="title">{s.title}</span>
+              {isStreaming ? <span className="session-live" aria-hidden="true" /> : null}
+            </button>
+            <span className="session-actions">
+              <button
+                className="icon-btn"
+                title="Rename chat"
+                aria-label={`Rename ${s.title}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  beginRename(s);
+                }}
+              >
+                <Icon name="edit" size={13} />
+              </button>
+              <button
+                className="icon-btn danger"
+                title={isStreaming ? "Stop the reply before deleting" : "Delete chat"}
+                aria-label={`Delete ${s.title}`}
+                disabled={isStreaming}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  removeSession(s);
+                }}
+              >
+                <Icon name="trash" size={13} />
+              </button>
+            </span>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const renderAssistantStatus = (m: ChatMessage): ReactNode => {
+    if (!m.pending) return null;
+    const tokens = estTokens(live.textLen || (m.content.length + (m.reasoning?.length ?? 0)));
+    const phase = live.phase || (m.reasoning && !m.content ? "Thinking…" : m.content ? "Writing reply…" : "Working…");
+    const secs = live.pending && live.startedAt ? liveElapsed / 1000 : 0;
+    return (
+      <div className="working" role="status" aria-live="polite">
+        <span className="spin working-spin">
+          <Icon name="refresh" size={14} />
+        </span>
+        <span className="working-phase">{phase}</span>
+        <span className="typing" aria-hidden="true">
+          <span />
+          <span />
+          <span />
+        </span>
+        <span className="working-stats mono">
+          {secs > 0 ? `${secs.toFixed(1)}s` : ""}
+          {tokens > 0 ? ` · ~${tokens} tok` : ""}
+        </span>
+      </div>
+    );
+  };
+
+  const renderMessage = (m: ChatMessage, index: number, list: ChatMessage[]) => {
+    const isLast = index === list.length - 1;
+    if (m.role === "user") {
+      return (
+        <div className="msg user" key={m.id}>
+          <div className="bubble">{m.content}</div>
+        </div>
+      );
+    }
+    const hasReasoning = !!m.reasoning && m.reasoning.length > 0;
+    const pendingHere = !!m.pending;
+    const phaseTokens = pendingHere ? estTokens(m.reasoning?.length ?? 0) : 0;
+    const st = m.stats;
+    const metaBits: string[] = [];
+    if (m.model) metaBits.push(m.model);
+    if (st?.promptTokens) metaBits.push(`${st.promptTokens} in`);
+    if (st?.completionTokens) metaBits.push(`${st.completionTokens} out`);
+    if (st?.tokPerSec) metaBits.push(`${st.tokPerSec.toFixed(1)} tok/s`);
+    if (st?.durationMs) metaBits.push(formatDuration(st.durationMs / 1000));
+    if (st?.firstTokenMs !== undefined) metaBits.push(`first token ${(st.firstTokenMs / 1000).toFixed(1)}s`);
+
+    return (
+      <div className={cx("msg assistant", pendingHere && "is-pending")} key={m.id}>
+        <span className="avatar">
+          <CatLogo size={24} />
+        </span>
+        <div className="bubble">
+          {hasReasoning ? (
+            <details className={cx("reasoning", pendingHere && !m.content && "live")} open={pendingHere && !m.content}>
+              <summary>
+                {pendingHere && !m.content ? (
+                  <span className="spin"><Icon name="refresh" size={12} /></span>
+                ) : (
+                  <Icon name="brain" size={13} />
+                )}
+                {pendingHere && !m.content ? "Thinking" : "Thought process"}
+                <span className="reasoning-meta mono">~{phaseTokens || estTokens((m.reasoning ?? "").length)} tok</span>
+              </summary>
+              <div className="reason-body">{m.reasoning}</div>
+            </details>
+          ) : null}
+
+          {m.pending && !m.content ? renderAssistantStatus(m) : null}
+
+          {m.content ? (
+            <div className="md-wrap">
+              <Markdown text={m.content} />
+              {pendingHere ? <span className="cursor-blink" aria-hidden="true" /> : null}
+            </div>
+          ) : null}
+
+          {!m.pending && !m.content && !m.error ? (
+            <div className="small muted">
+              {m.stopped
+                ? "Stopped before any output."
+                : m.reasoning
+                  ? "The model spent its reply thinking and never wrote an answer. Turn Thinking off, raise output tokens, or try a stronger quant."
+                  : "The model returned an empty reply. Try Regenerate or raising the output token limit."}
+            </div>
+          ) : null}
+
+          {m.toolCalls?.length ? (
+            <div className="tool-calls">
+              {m.toolCalls.map((tc, i) => (
+                <div className="tool-call" key={i}>
+                  <span className="pill outline">
+                    <Icon name="wrench" size={11} /> {tc.name}
+                  </span>
+                  <code>{tc.arguments}</code>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {m.error ? (
+            <div className="msg-error" role="alert">
+              <Icon name="alert" size={14} />
+              <div>
+                <b>Couldn't get a reply.</b> {m.error}
+              </div>
+            </div>
+          ) : null}
+
+          {m.stopped ? <span className="pill warn">Stopped</span> : null}
+
+          {!pendingHere && (m.content || m.error) ? (
+            <div className="msg-foot">
+              {metaBits.length ? <span className="msg-meta">{metaBits.join(" · ")}</span> : <span />}
+              <div className="msg-actions">
+                {m.content ? (
+                  <button className="btn ghost sm" onClick={() => void copyMsg(m)} title="Copy reply">
+                    <Icon name="copy" size={13} /> Copy
+                  </button>
+                ) : null}
+                {isLast && !busy && !m.error ? (
+                  <button className="btn ghost sm" onClick={() => regenerate(m)} title="Generate this reply again">
+                    <Icon name="refresh" size={13} /> Regenerate
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="chat-layout">
-      <aside className="session-rail">
-        <button className="btn primary sm" onClick={startNewChat} disabled={busy} style={{ marginBottom: 10 }}>
-          <Icon name="plus" size={14} /> New chat
-        </button>
+      <aside className="session-rail" aria-label="Chats">
+        <div className="rail-head">
+          <button className="btn primary sm rail-new" onClick={startNewChat} title="Start a fresh conversation">
+            <Icon name="plus" size={14} /> New chat
+          </button>
+        </div>
+        {sessions.length >= 4 ? (
+          <div className="rail-search">
+            <Icon name="search" size={13} />
+            <input
+              className="input sm"
+              placeholder="Search chats"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              aria-label="Search chats"
+            />
+          </div>
+        ) : null}
         <div className="session-list">
-          {sessions.length === 0 ? (
-            <div className="small muted" style={{ padding: "10px 8px" }}>
-              No conversations yet. Start one on the right.
-            </div>
+          {visibleSessions.length ? (
+            visibleSessions.map(renderSession)
+          ) : sessions.length ? (
+            <div className="tiny muted rail-empty">No chats match “{query.trim()}”.</div>
           ) : (
-            [...sessions]
-              .sort((a, b) => b.updatedAt - a.updatedAt)
-              .map((s) => (
-                <div
-                  key={s.id}
-                  className={cx("session-item", active?.id === s.id && "active")}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => {
-                    if (busy) return;
-                    setActiveId(s.id);
-                    setNotice(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !busy) setActiveId(s.id);
-                  }}
-                >
-                  <Icon name="chat" size={14} />
-                  <span className="title">{s.title || "New chat"}</span>
-                  <button
-                    className="del"
-                    title="Delete conversation"
-                    aria-label="Delete conversation"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      removeSession(s.id);
-                    }}
-                  >
-                    <Icon name="trash" size={13} />
-                  </button>
-                </div>
-              ))
+            <div className="tiny muted rail-empty">No chats yet. Say hello below.</div>
           )}
         </div>
-        <div className="tiny muted" style={{ paddingTop: 8, borderTop: "1px solid var(--border)" }}>
-          Chats stay in this browser only.
+        <div className="rail-foot tiny muted">
+          Chats are saved in this app profile. Double-click a chat name (or use the pencil) to rename it.
         </div>
       </aside>
 
       <div className="thread-wrap">
-        <div className="chat-modelbar" ref={menuRef} style={{ position: "relative" }}>
-          <button
-            className="model-chip"
-            onClick={() => setModelMenu((v) => !v)}
-            title="Switch model"
-            aria-haspopup="listbox"
-            aria-expanded={modelMenu}
-          >
-            <span className={cx("dot", liveLoaded === modelId && "live")} />
-            <span className="ellipsis" style={{ maxWidth: 280 }}>
-              {selected?.name ?? "Choose a model"}
-            </span>
-            <Icon name="chevron" size={14} />
-          </button>
-          {selected ? (
-            <span className="pill">{selected.quant ?? "GGUF"}</span>
-          ) : null}
-          {selected && liveLoaded !== selected.groupId ? (
-            <span className="pill outline" title="Will be loaded automatically when you send">
-              loads on send
-            </span>
-          ) : null}
-          {liveLoaded === selected?.groupId && selected ? <span className="pill ok">live</span> : null}
-          {busy ? (
-            <span className="pill warn">
-              <Icon name="pulse" size={12} /> {phase} {elapsedMs > 500 ? `· ${formatDuration(elapsedMs / 1000)}` : ""}
-            </span>
-          ) : null}
-          <span className="grow" />
-          {tokPerSec ? <span className="pill accent">{tokPerSec.toFixed(1)} tok/s</span> : null}
-          <button className="btn ghost sm" onClick={() => ctx.openModel()} title="Open Model Hub">
-            <Icon name="models" size={14} /> <span className="hide-sm">Model Hub</span>
-          </button>
-
-          {modelMenu ? (
-            <div
-              className="popover"
-              style={{ top: 44, left: 18, width: 360, maxHeight: 380, overflow: "auto" }}
-              role="listbox"
+        <div className="chat-modelbar">
+          <div className="model-select-wrap" ref={menuWrapRef}>
+            <button
+              className={cx("model-select-btn", modelMenu && "open")}
+              onClick={() => {
+                setModelMenu((v) => !v);
+                setSettingsOpen(false);
+                setModelQuery("");
+              }}
+              aria-haspopup="listbox"
+              aria-expanded={modelMenu}
+              title="Choose the model for this chat"
             >
-              <div className="row between" style={{ marginBottom: 8 }}>
-                <b className="small">Ready models</b>
-                <button className="btn ghost sm" onClick={() => { setModelMenu(false); ctx.openModel(); }}>
-                  Manage
-                </button>
-              </div>
-              {readyModels.length === 0 ? (
-                <div className="small muted" style={{ padding: "8px 2px" }}>
-                  Nothing downloaded yet. Open the Model Hub to add one.
-                </div>
-              ) : (
-                readyModels.map((m) => (
-                  <button
-                    key={m.groupId}
-                    className={cx("theme-opt", m.groupId === modelId && "active")}
-                    style={{ justifyContent: "space-between", padding: "8px 9px", marginBottom: 2 }}
-                    onClick={() => {
-                      setModelId(m.groupId);
-                      localStorage.setItem(MODEL_KEY, m.groupId);
-                      setModelMenu(false);
-                    }}
-                    title={m.name}
-                    role="option"
-                    aria-selected={m.groupId === modelId}
-                  >
-                    <span className="row" style={{ gap: 7, minWidth: 0 }}>
-                      <span className={cx("dot-status", liveLoaded === m.groupId ? "ready" : "")} />
-                      <span className="ellipsis" style={{ maxWidth: 215 }}>{m.name}</span>
-                    </span>
-                    <span className="tiny muted">{m.quant ?? formatBytes(m.totalBytes)}</span>
-                  </button>
-                ))
-              )}
-              {models.length > readyModels.length ? (
-                <div className="tiny muted" style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
-                  {models.length - readyModels.length} more in progress or incomplete in the Model Hub.
-                </div>
+              <span className="model-select-ico">
+                <Icon name="models" size={17} />
+              </span>
+              <span className="model-select-text">
+                <span className="model-select-cap">Model</span>
+                <span className="model-select-name">
+                  {selected ? modelLabel(selected) : readyModels.length ? "Choose a model" : "No model ready"}
+                </span>
+                <span className="model-select-desc">
+                  {selected
+                    ? `${modelDescription(selected)}${liveLoaded?.groupId === selected.groupId ? ` · ${liveLoaded.contextSize.toLocaleString()} ctx` : ""}`
+                    : "Pick a downloaded model or open the Model Hub"}
+                </span>
+              </span>
+              {selected ? (
+                liveLoaded?.groupId === selected.groupId ? (
+                  <span className="pill ok model-select-state">
+                    <span className="dot live" /> Live
+                  </span>
+                ) : (
+                  <span className="pill outline model-select-state">On demand</span>
+                )
               ) : null}
-            </div>
-          ) : null}
+              <Icon name="chevron" size={15} />
+            </button>
+
+            {modelMenu ? (
+              <div className="model-menu" role="listbox" aria-label="Models">
+                <div className="model-menu-search">
+                  <Icon name="search" size={14} />
+                  <input
+                    className="input sm"
+                    autoFocus
+                    placeholder="Search models"
+                    value={modelQuery}
+                    onChange={(e) => setModelQuery(e.target.value)}
+                    onKeyDown={(e) => e.stopPropagation()}
+                  />
+                </div>
+                {liveLoaded ? (
+                  <div className="model-menu-loaded">
+                    <span className="row" style={{ gap: 6 }}>
+                      <span className="dot live" />
+                      <b className="small ellipsis">{(() => { const lv = models.find((x) => x.groupId === liveLoaded.groupId); return lv ? modelLabel(lv) : liveLoaded.displayName; })()}</b>
+                    </span>
+                    <button className="btn ghost sm" onClick={() => void eject()} disabled={ejecting || busy} title="Unload from memory">
+                      <Icon name="eject" size={13} /> {ejecting ? "Ejecting…" : "Eject"}
+                    </button>
+                  </div>
+                ) : null}
+                <div className="model-menu-list">
+                  {menuModels.length ? (
+                    menuModels.map((m) => {
+                      const isSel = m.groupId === modelId;
+                      return (
+                        <button
+                          key={m.groupId}
+                          role="option"
+                          aria-selected={isSel}
+                          className={cx("model-option", isSel && "selected")}
+                          onClick={() => (m.ready ? pickModel(m.groupId) : (setModelMenu(false), ctx.openModel()))}
+                        >
+                          <span className="model-option-main">
+                            <span className="model-option-name ellipsis">
+                              {modelLabel(m)}
+                              {liveLoaded?.groupId === m.groupId ? <span className="pill ok tiny-pill">Live</span> : null}
+                            </span>
+                            <span className="model-option-sub ellipsis">
+                              {[m.repoId, m.quant, m.totalBytes ? formatBytes(m.totalBytes) : null].filter(Boolean).join(" · ")}
+                            </span>
+                          </span>
+                          <span className="model-option-side">
+                            {m.ready ? <FitPill fit={m.fit} short /> : <span className="pill outline">{m.status}</span>}
+                            {isSel ? <Icon name="check" size={15} /> : null}
+                          </span>
+                        </button>
+                      );
+                    })
+                  ) : models.length ? (
+                    <div className="empty tiny">No models match “{modelQuery.trim()}”.</div>
+                  ) : (
+                    <div className="empty tiny">No models downloaded yet. Open the Model Hub to add one.</div>
+                  )}
+                </div>
+                <div className="model-menu-foot">
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => {
+                      setModelMenu(false);
+                      ctx.openModel();
+                    }}
+                  >
+                    <Icon name="globe" size={13} /> Search Hugging Face…
+                  </button>
+                  <button className="btn ghost sm" onClick={() => void loadModels()} title="Rescan models">
+                    <Icon name="refresh" size={13} /> Rescan
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="chat-modelbar-right">
+            {selected?.quant ? <span className="pill hide-sm">{selected.quant}</span> : null}
+            {selected && selected.fit ? <span className="hide-sm"><FitPill fit={selected.fit} short /></span> : null}
+            <button className="btn ghost sm" onClick={() => ctx.openModel()} title="Open Model Hub">
+              <Icon name="download" size={14} /> Get models
+            </button>
+          </div>
         </div>
 
         <div className="messages" ref={scrollRef}>
-          {!active || active.messages.length === 0 ? (
+          {showWelcome ? (
             <div className="welcome">
-              <div className="welcome-logo">
-                <CatLogo size={50} />
-              </div>
+              <span className="welcome-logo">
+                <CatLogo size={56} />
+              </span>
               <h2>What can I help you run?</h2>
               <p>
-                {selected
-                  ? `${selected.name} is selected. Send a message and MeowAI will fit it to this machine automatically.`
-                  : "Choose a downloaded model, or add one from the Model Hub. Everything runs locally and your prompts never leave your network."}
+                {selected && selected.ready ? (
+                  <>
+                    <b>{modelLabel(selected)}</b> is selected. Send a message and MeowAI will load it on demand, or switch models
+                    with the <b>Model</b> selector above.
+                  </>
+                ) : readyModels.length ? (
+                  <>Choose a model with the selector above, or download one from the Model Hub.</>
+                ) : (
+                  <>No model is ready yet. Open the Model Hub to download a GGUF — MeowAI checks how each quant fits this machine first.</>
+                )}
               </p>
-              {readyModels.length === 0 ? (
-                <div style={{ marginBottom: 16 }}>
+              {!selected && !readyModels.length ? (
+                <div className="row" style={{ justifyContent: "center", marginBottom: 14 }}>
                   <button className="btn primary" onClick={() => ctx.openModel()}>
-                    <Icon name="models" size={15} /> Find a model for this machine
+                    <Icon name="models" size={15} /> Open Model Hub
                   </button>
                 </div>
               ) : null}
-              {notice ? <div className="pill warn" style={{ marginBottom: 12 }}>{notice}</div> : null}
               <div className="starters">
                 {STARTERS.map((s) => (
                   <button
                     key={s.label}
                     className="starter"
-                    onClick={() => {
-                      if (!selected) {
-                        ctx.openModel();
-                        return;
-                      }
-                      setInput(s.prompt);
-                      window.setTimeout(() => taRef.current?.focus(), 20);
-                    }}
+                    onClick={() => send(s.prompt)}
+                    disabled={busy}
+                    title={s.prompt}
                   >
-                    <b style={{ display: "block", color: "var(--text)", marginBottom: 3 }}>{s.label}</b>
-                    <span className="small muted" style={{ display: "block" }}>
-                      {s.prompt.length > 78 ? `${s.prompt.slice(0, 78)}…` : s.prompt}
+                    <span className="starter-ico">
+                      <Icon name={s.icon} size={15} />
+                    </span>
+                    <span>
+                      <b>{s.label}</b>
+                      <span className="starter-sub">{s.prompt}</span>
                     </span>
                   </button>
                 ))}
               </div>
+              <p className="tiny muted welcome-foot">
+                Your chats stay in this app profile. Models, downloads and logs live inside one MeowAI home folder.
+              </p>
             </div>
           ) : (
             <div className="messages-inner">
-              {active.messages.map((m) =>
-                m.role === "user" ? (
-                  <div className="msg user" key={m.id}>
-                    <div className="bubble">{m.content}</div>
-                  </div>
-                ) : (
-                  <div className="msg assistant" key={m.id}>
-                    <div className="avatar">
-                      <CatLogo size={20} />
-                    </div>
-                    <div className="bubble">
-                      <div className="msg-meta">
-                        <b>MeowAI</b>
-                        {m.model ? <span>{m.model}</span> : null}
-                        {m.stats?.promptTokens ? <span>{m.stats.promptTokens} in</span> : null}
-                        {m.stats?.completionTokens ? <span>{m.stats.completionTokens} out</span> : null}
-                        {m.stats?.tokPerSec ? <span>{m.stats.tokPerSec.toFixed(1)} tok/s</span> : null}
-                        {m.pending ? <span className="pill accent">streaming</span> : null}
-                      </div>
-
-                      {m.reasoning ? (
-                        <details className="reasoning" open={m.pending}>
-                          <summary>
-                            <Icon name="spark" size={13} /> Reasoning
-                          </summary>
-                          <div className="reason-body">{m.reasoning}</div>
-                        </details>
-                      ) : null}
-
-                      {m.toolCalls?.length ? (
-                        <div className="reasoning" style={{ padding: 10 }}>
-                          {m.toolCalls.map((c, i) => (
-                            <div key={i} className="small" style={{ marginBottom: i === m.toolCalls!.length - 1 ? 0 : 8 }}>
-                              <b className="mono">{c.name}</b>
-                              <pre className="codeblock" style={{ margin: "5px 0 0", whiteSpace: "pre-wrap" }}>{c.arguments || "{}"}</pre>
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
-
-                      {m.content ? (
-                        <div className="md">
-                          <Markdown text={m.content} />
-                          {m.pending ? <span className="cursor-blink" /> : null}
-                        </div>
-                      ) : m.pending ? (
-                        <div className="typing" aria-label="Generating">
-                          <span /><span /><span />
-                        </div>
-                      ) : null}
-
-                      {m.error ? (
-                        <div className="pill bad" style={{ marginTop: 8, whiteSpace: "normal" }}>
-                          <Icon name="alert" size={13} /> {m.error}
-                        </div>
-                      ) : null}
-
-                      <div className="msg-actions">
-                        <button
-                          className="btn ghost sm"
-                          title="Copy reply"
-                          onClick={async () => {
-                            const ok = await copyText(m.content);
-                            ctx.toast(ok ? "Copied to clipboard" : "Could not copy", ok ? "ok" : "bad");
-                          }}
-                        >
-                          <Icon name="copy" size={13} /> Copy
-                        </button>
-                        {m.stats?.durationMs ? (
-                          <span className="tiny muted" style={{ padding: "5px 6px" }}>
-                            {formatDuration(m.stats.durationMs / 1000)}
-                          </span>
-                        ) : null}
-                      </div>
-                    </div>
-                  </div>
-                ),
-              )}
+              {active!.messages.map((m, i, list) => renderMessage(m, i, list))}
             </div>
           )}
         </div>
 
         <div className="composer-wrap">
-          {liveLoaded && selected && liveLoaded !== selected.groupId ? (
-            <div className="small muted" style={{ maxWidth: 820, margin: "0 auto 6px", paddingLeft: 4 }}>
-              <Icon name="alert" size={13} /> {ctx.overview?.loaded?.displayName} is currently loaded. Sending will swap in {selected.name}.
+          {notice ? (
+            <div className="composer-notice" role="status">
+              <Icon name="alert" size={13} /> {notice}
+              <button className="icon-btn" onClick={() => setNotice(null)} aria-label="Dismiss notice">
+                <Icon name="x" size={12} />
+              </button>
             </div>
           ) : null}
           <div className="composer">
             <textarea
               ref={taRef}
-              rows={1}
-              placeholder={
-                selected ? `Message ${selected.name}…` : "Choose a model to start chatting…"
-              }
               value={input}
+              rows={1}
+              placeholder={selected?.ready ? `Message ${modelLabel(selected)}…` : "Pick or download a model, then say hello…"}
+              aria-label="Message"
               onChange={(e) => {
                 setInput(e.target.value);
-                autoGrow();
+                autoGrow(e.target);
+                if (notice) setNotice(null);
               }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
-                  void send();
+                  if (!busy) send();
                 }
               }}
-              aria-label="Message"
-              disabled={false}
             />
             <div className="composer-foot">
+              <div className="composer-tools">
+                <div className="composer-pop-wrap" ref={settingsWrapRef}>
+                  <button
+                    className={cx("tool-pill", settings.thinking && "on")}
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      setSettings((s) => ({ ...s, thinking: !s.thinking }));
+                    }}
+                    aria-pressed={settings.thinking}
+                    title={
+                      settings.thinking
+                        ? "Thinking is on: the model reasons before answering (slower, deeper)"
+                        : "Thinking is off: faster direct answers. Turn on for reasoning models."
+                    }
+                  >
+                    <Icon name="brain" size={14} />
+                    Thinking
+                    <span className="tool-pill-state">{settings.thinking ? "On" : "Off"}</span>
+                  </button>
+                </div>
+                <button
+                  className={cx("tool-pill", settingsOpen && "on")}
+                  onClick={() => {
+                    setSettingsOpen((v) => !v);
+                    setModelMenu(false);
+                  }}
+                  aria-expanded={settingsOpen}
+                  title="Chat settings: temperature, reply length, system prompt"
+                >
+                  <Icon name="sliders" size={14} />
+                  Chat settings
+                </button>
+              </div>
               <span className="composer-hint hide-sm">
-                Enter to send · Shift+Enter for a new line
+                {busy ? "Generating…" : "Enter to send · Shift+Enter for a new line"}
               </span>
-              <span className="grow" />
-              {!selected && readyModels.length > 0 ? (
-                <span className="tiny muted">No model selected</span>
-              ) : null}
               {busy ? (
-                <button className="send-btn stop" onClick={stop} title="Stop generating" aria-label="Stop generating">
+                <button className="send-btn stop" onClick={stop} aria-label="Stop generating" title="Stop generating (keeps partial reply)">
                   <Icon name="stop" size={15} />
                 </button>
               ) : (
                 <button
                   className="send-btn"
-                  onClick={() => void send()}
+                  onClick={() => send()}
                   disabled={!input.trim()}
-                  title="Send message"
                   aria-label="Send message"
+                  title="Send (Enter)"
                 >
-                  <Icon name="send" size={15} />
+                  <Icon name="send" size={16} />
                 </button>
               )}
             </div>
+
+            {settingsOpen ? (
+              <div className="chat-settings-pop" role="dialog" aria-label="Chat settings">
+                <div className="row between" style={{ marginBottom: 8 }}>
+                  <b className="small">
+                    <Icon name="sliders" size={14} /> Chat settings
+                  </b>
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => setSettings(DEFAULT_SETTINGS)}
+                    title="Reset to defaults"
+                  >
+                    Reset
+                  </button>
+                </div>
+                <label className="field small">
+                  <span className="row between">
+                    <span>Temperature</span>
+                    <span className="mono">{settings.temperature.toFixed(2)}</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={2}
+                    step={0.05}
+                    value={settings.temperature}
+                    onChange={(e) => setSettings((s) => ({ ...s, temperature: Number(e.target.value) }))}
+                    aria-label="Temperature"
+                  />
+                  <span className="tiny muted">Lower is focused and predictable; higher is more creative.</span>
+                </label>
+                <label className="field small">
+                  Max reply tokens
+                  <select
+                    className="input sm"
+                    value={settings.maxTokens}
+                    onChange={(e) => setSettings((s) => ({ ...s, maxTokens: Number(e.target.value) }))}
+                  >
+                    {[256, 512, 1024, 2048, 4096].map((n) => (
+                      <option key={n} value={n}>
+                        {n} tokens
+                      </option>
+                    ))}
+                  </select>
+                  <span className="tiny muted">Caps each reply so a rambling model never hangs the chat.</span>
+                </label>
+                <label className="field small">
+                  System prompt
+                  <textarea
+                    className="textarea"
+                    rows={3}
+                    value={settings.system}
+                    maxLength={8000}
+                    placeholder="Optional: e.g. You are a concise, friendly assistant."
+                    onChange={(e) => setSettings((s) => ({ ...s, system: e.target.value }))}
+                  />
+                </label>
+                <div className="tiny muted">
+                  Tip: <b>Thinking</b> only affects reasoning models (Qwen3 / Qwen3.5 style). Other models ignore it.
+                </div>
+              </div>
+            ) : null}
           </div>
-          <div className="tiny muted" style={{ maxWidth: 820, margin: "6px auto 0", textAlign: "center" }}>
-            Local inference can make mistakes. Check important answers. Nothing leaves this machine unless you expose the daemon.
+          <div className="composer-foot-note tiny muted">
+            Runs locally with llama.cpp · prompts never leave this machine.
+            {live.pending ? (
+              <span className="live-note">
+                {" "}
+                · <span className="spin"><Icon name="refresh" size={11} /></span> {live.phase || "Working…"} {liveElapsed > 0 ? `${(liveElapsed / 1000).toFixed(1)}s` : ""}
+              </span>
+            ) : null}
           </div>
         </div>
       </div>
+      {confirmRemove ? (
+        <ConfirmDialog
+          title={`Delete chat “${confirmRemove.title}”?`}
+          body={`This removes ${confirmRemove.messages.length} message${confirmRemove.messages.length === 1 ? "" : "s"} from this browser. It cannot be undone.`}
+          confirmLabel="Delete chat"
+          danger
+          onCancel={() => setConfirmRemove(null)}
+          onConfirm={confirmRemoveSession}
+        />
+      ) : null}
     </div>
   );
 }

@@ -602,7 +602,7 @@ pub fn doctor(config: &Config, db: &Db) -> Result<DoctorReport> {
         detail: match (&llama, &version) {
             (Some(p), Some(v)) => format!("{} ({})", p.display(), v),
             (Some(p), None) => format!("{} found, but --version failed", p.display()),
-            (None, _) => "llama-server not installed yet. Use Install runtime in the app or run ./meowai bootstrap".into(),
+            (None, _) => "llama-server not installed yet. Run ./meowai bootstrap to download the runtime into your MeowAI home.".into(),
         },
     });
 

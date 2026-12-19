@@ -70,6 +70,27 @@ export async function copyText(text: string): Promise<boolean> {
   }
 }
 
+/** True when the letters/digits of `needle` already appear in `haystack`. */
+function alnum(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/**
+ * Clean, non-redundant display title for a model group.
+ *
+ * Hub groups are named "<repo> · <variant label>" while a variant's quant is
+ * reported separately ("UD-Q2_K_XL"). Reconciled local files are named after
+ * the file itself, which already contains the quant. Show the short name and
+ * only append the quant when it is not already part of the name.
+ */
+export function modelLabel(m: { name: string; quant?: string | null }): string {
+  const short = (m.name || 'Model').split(' · ')[0].trim() || 'Model';
+  const quant = m.quant?.trim();
+  if (!quant) return short;
+  if (alnum(short).includes(alnum(quant))) return short;
+  return `${short} · ${quant}`;
+}
+
 export function safeConfigString(value: unknown): string {
   try {
     return JSON.stringify(value ?? {}, null, 2);

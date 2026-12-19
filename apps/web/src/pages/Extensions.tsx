@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
 import type { Extension } from "../types";
 import { cx } from "../lib";
-import { Empty, Modal, SectionTitle, Skeleton } from "../components/Ui";
+import { ConfirmDialog, Empty, Modal, SectionTitle, Skeleton } from "../components/Ui";
 import type { AppCtx } from "../App";
 import { errText } from "./Models";
 
@@ -32,6 +32,7 @@ export default function ExtensionsPage({ ctx }: { ctx: AppCtx }) {
   const [form, setForm] = useState({ ...EMPTY_FORM });
   const [formErr, setFormErr] = useState<string | null>(null);
   const [filter, setFilter] = useState<Extension["kind"] | "all">("all");
+  const [removeTarget, setRemoveTarget] = useState<Extension | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -64,11 +65,11 @@ export default function ExtensionsPage({ ctx }: { ctx: AppCtx }) {
   };
 
   const remove = async (ext: Extension) => {
-    if (!window.confirm(`Remove “${ext.name}”? The definition is deleted from the ledger; nothing else on disk is touched.`)) return;
     setBusy(ext.id);
     try {
       await api.deleteExtension(ext.id);
       setItems((prev) => prev.filter((e) => e.id !== ext.id));
+      setRemoveTarget(null);
       ctx.toast("Extension removed.", "ok");
     } catch (e) {
       ctx.toast(errText(e), "bad");
@@ -239,7 +240,7 @@ export default function ExtensionsPage({ ctx }: { ctx: AppCtx }) {
                     <button className="btn ghost sm" disabled={busy === ext.id} onClick={() => startEdit(ext)}>
                       Edit
                     </button>
-                    <button className="btn ghost danger sm" disabled={busy === ext.id} onClick={() => void remove(ext)}>
+                    <button className="btn ghost danger sm" disabled={busy === ext.id} onClick={() => setRemoveTarget(ext)}>
                       Remove
                     </button>
                   </div>
@@ -359,6 +360,18 @@ export default function ExtensionsPage({ ctx }: { ctx: AppCtx }) {
             </label>
           </div>
         </Modal>
+      ) : null}
+
+      {removeTarget ? (
+        <ConfirmDialog
+          title={`Remove ${removeTarget.name}?`}
+          body="The definition is deleted from the ledger and can no longer be used. Nothing else on disk is touched."
+          confirmLabel="Remove extension"
+          danger
+          busy={busy === removeTarget.id}
+          onCancel={() => setRemoveTarget(null)}
+          onConfirm={() => void remove(removeTarget)}
+        />
       ) : null}
     </>
   );
