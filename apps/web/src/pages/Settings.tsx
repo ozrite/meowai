@@ -107,7 +107,7 @@ export default function SettingsPage({ ctx }: { ctx: AppCtx }) {
     }
   };
 
-  const openaiUrl = ctx.overview?.openaiBaseUrl ?? "http://127.0.0.1:8787/v1";
+  const openaiUrl = ctx.overview?.openaiBaseUrl ?? "http://127.0.0.1:18787/v1";
   const hasKey = !!getKey();
 
   return (
@@ -185,7 +185,7 @@ export default function SettingsPage({ ctx }: { ctx: AppCtx }) {
                 className="input"
                 value={base}
                 onChange={(e) => setBase(e.target.value)}
-                placeholder="Leave empty for same origin, or http://127.0.0.1:8787"
+                placeholder="Leave empty for same origin, or http://127.0.0.1:18787"
                 spellCheck={false}
                 autoComplete="off"
               />

@@ -29,7 +29,11 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "externalBin": ["binaries/meowd"],
     "category": "DeveloperTool",
+    "resources": {
+      "resources/llama/": "llama/"
+    },
     "shortDescription": "Local open-source AI workbench",
     "longDescription": "MeowAI runs open GGUF models from Hugging Face fully on your machine with a Fit Engine, resumable model hub, and OpenAI-compatible API. MIT licensed.",
     "icon": [

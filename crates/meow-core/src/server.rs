@@ -298,7 +298,7 @@ async fn root_landing() -> Html<&'static str> {
 <p>The API is live. The web UI has not been built yet, or <code>MEOWAI_WEB_DIR</code> does not point at <code>index.html</code>.</p>
 <p>Build it with <code>npm install && npm run build</code>, or use the API directly:</p>
 <pre><code>KEY=$(cat ~/.meowai/run/local-api-key)
-curl http://127.0.0.1:8787/v1/models -H "Authorization: Bearer $KEY"</code></pre>
+curl http://127.0.0.1:18787/v1/models -H "Authorization: Bearer $KEY"</code></pre>
 <p>Health: <a href="/health">/health</a> · Docs: <code>docs/</code></p>
 </body></html>"#,
     )

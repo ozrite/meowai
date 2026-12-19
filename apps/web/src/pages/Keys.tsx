@@ -51,7 +51,7 @@ export default function KeysPage({ ctx }: { ctx: AppCtx }) {
     void refresh();
   }, [refresh]);
 
-  const base = ctx.overview?.openaiBaseUrl ?? "http://127.0.0.1:8787/v1";
+  const base = ctx.overview?.openaiBaseUrl ?? "http://127.0.0.1:18787/v1";
   const root = base.replace(/\/v1$/, "");
 
   const create = async () => {

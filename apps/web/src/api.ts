@@ -20,7 +20,7 @@ export function apiBase(): string {
   // Tauri production builds are served from a custom scheme and talk to the
   // local daemon directly. Web builds use same-origin (proxied by Vite in dev).
   if (location.protocol === 'tauri:' || location.hostname === 'tauri.localhost') {
-    return 'http://127.0.0.1:8787';
+    return 'http://127.0.0.1:18787';
   }
   return '';
 }

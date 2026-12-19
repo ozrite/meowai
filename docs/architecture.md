@@ -9,7 +9,7 @@ universal GGUF runtime. Everything is MIT-licensed.
 │  Chat  ·  Model Hub (presets, search, quant picker)  ·  API keys  ·  Extensions   │
 │  Activity (ledger, doctor, repair)  ·  Settings (themes, endpoint)  ·  Pulse panel │
 └───────────────────────────────────────┬────────────────────────────────────────────┘
-                                        │ same-origin HTTP / SSE  (or http://127.0.0.1:8787)
+                                        │ same-origin HTTP / SSE  (or http://127.0.0.1:18787)
 ┌───────────────────────────────────────▼─────── crates/meowd ────────────────────────┐
 │ REST admin API (/api/*)  ·  OpenAI-compatible gateway (/v1/*)  ·  single-page app   │
 └───────────────────────────────────────┬────────────────────────────────────────────┘

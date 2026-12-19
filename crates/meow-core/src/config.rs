@@ -46,7 +46,7 @@ impl Config {
         let bind = std::env::var("MEOWAI_BIND")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 8787)));
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 18787)));
         let llama_server = std::env::var_os("MEOWAI_LLAMA_SERVER").map(PathBuf::from);
         let web_dir = std::env::var_os("MEOWAI_WEB_DIR").map(PathBuf::from);
         let hf_endpoint = std::env::var("MEOWAI_HF_ENDPOINT")

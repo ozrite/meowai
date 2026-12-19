@@ -342,7 +342,7 @@ export function HelpModal({ ctx, onClose }: { ctx: AppCtx; onClose: () => void }
         </p>
         <div className="small muted" style={{ marginTop: 12, lineHeight: 1.8 }}>
           <div><b style={{ color: "var(--text)" }}>Model Hub</b> — search Hugging Face GGUF repos, pick a fit-ranked quantization, resume safely.</div>
-          <div><b style={{ color: "var(--text)" }}>API Keys</b> — OpenAI-compatible endpoint at <span className="mono">{o?.openaiBaseUrl ?? "http://127.0.0.1:8787/v1"}</span>.</div>
+          <div><b style={{ color: "var(--text)" }}>API Keys</b> — OpenAI-compatible endpoint at <span className="mono">{o?.openaiBaseUrl ?? "http://127.0.0.1:18787/v1"}</span>.</div>
           <div><b style={{ color: "var(--text)" }}>Pulse</b> — watch RAM, disk, fit and speed while you chat.</div>
           <div><b style={{ color: "var(--text)" }}>Themes</b> — light/dark plus 5 accents; toggle with ⌘/Ctrl + J.</div>
         </div>
@@ -570,7 +570,7 @@ export default function App() {
                     className="input"
                     value={manualBase}
                     onChange={(e) => setManualBase(e.target.value)}
-                    placeholder="http://127.0.0.1:8787"
+                    placeholder="http://127.0.0.1:18787"
                     spellCheck={false}
                     autoComplete="off"
                   />

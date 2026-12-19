@@ -37,7 +37,7 @@ else
 fi
 mkdir -p "$HOME_DIR"
 
-BIND="${MEOWAI_BIND:-127.0.0.1:8787}"
+BIND="${MEOWAI_BIND:-127.0.0.1:18787}"
 if [ -n "${MEOWAI_URL:-}" ]; then BASE="$MEOWAI_URL"; else BASE="http://$BIND"; fi
 
 # ---- Pretty output ---------------------------------------------------------
@@ -179,7 +179,7 @@ Usage: ${B}meowai <command>${R} [options]
 
   ${B}Global options${R} (environment)
     MEOWAI_HOME          Single data folder. Default: ~/.meowai (dev: .meowai)
-    MEOWAI_BIND          Address to bind. Default: 127.0.0.1:8787
+    MEOWAI_BIND          Address to bind. Default: 127.0.0.1:18787
     MEOWAI_LLAMA_SERVER  Explicit path to llama-server
 
 Examples

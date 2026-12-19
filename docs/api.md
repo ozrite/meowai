@@ -1,6 +1,6 @@
 # HTTP API
 
-Default base: `http://127.0.0.1:8787`. All `/api/*` and `/v1/*` requests need
+Default base: `http://127.0.0.1:18787`. All `/api/*` and `/v1/*` requests need
 `Authorization: Bearer <key>` or `x-api-key: <key>`. `/health` and
 `/api/bootstrap` are unauthenticated; bootstrap is loopback-only.
 
@@ -57,7 +57,7 @@ The proxy loads the model on demand; swapping models unloads the previous one.
 ### Example
 
 ```bash
-curl http://127.0.0.1:8787/v1/chat/completions \
+curl http://127.0.0.1:18787/v1/chat/completions \
   -H "Authorization: Bearer $MEOWAI_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model":"auto","stream":true,
@@ -74,7 +74,7 @@ The OpenAI gateway mirrors OpenAI's error envelope.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `MEOWAI_HOME` | `~/.meowai` (`./.meowai` dev) | single root folder |
-| `MEOWAI_BIND` | `127.0.0.1:8787` | daemon bind address |
+| `MEOWAI_BIND` | `127.0.0.1:18787` | daemon bind address |
 | `MEOWAI_LLAMA_SERVER` | auto | explicit llama-server path |
 | `MEOWAI_WEB_DIR` | built-in finder | override UI `dist/` |
 | `MEOWAI_HF_ENDPOINT` | `https://huggingface.co` | Hugging Face mirror |

@@ -52,7 +52,7 @@ async fn serve_cmd() -> Result<()> {
 
 fn print_help() {
     println!(
-        "MeowAI daemon {VERSION}\n\nUSAGE:\n  meowd [serve]                 start the local daemon\n  meowd doctor                  reconcile the ledger and print health\n  meowd key local               print the local desktop API key (if bootstrap enabled)\n  meowd presets                 print curated model hub presets\n  meowd --version\n\nENVIRONMENT:\n  MEOWAI_HOME                   single MeowAI root (default ~/.meowai)\n  MEOWAI_BIND                   listen address (default 127.0.0.1:8787)\n  MEOWAI_LLAMA_SERVER           explicit llama-server binary\n  MEOWAI_LLAMA                 deprecated alias handled by scripts\n  HF_TOKEN                      optional Hugging Face token for gated repos\n  MEOWAI_IDLE_UNLOAD_SECS       unload after idle (default 900, 0 disables)\n"
+        "MeowAI daemon {VERSION}\n\nUSAGE:\n  meowd [serve]                 start the local daemon\n  meowd doctor                  reconcile the ledger and print health\n  meowd key local               print the local desktop API key (if bootstrap enabled)\n  meowd presets                 print curated model hub presets\n  meowd --version\n\nENVIRONMENT:\n  MEOWAI_HOME                   single MeowAI root (default ~/.meowai)\n  MEOWAI_BIND                   listen address (default 127.0.0.1:18787)\n  MEOWAI_LLAMA_SERVER           explicit llama-server binary\n  MEOWAI_LLAMA                 deprecated alias handled by scripts\n  HF_TOKEN                      optional Hugging Face token for gated repos\n  MEOWAI_IDLE_UNLOAD_SECS       unload after idle (default 900, 0 disables)\n"
     );
 }
 

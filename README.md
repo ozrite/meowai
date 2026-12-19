@@ -29,7 +29,7 @@ cargo build --release -p meowd
 npm install && npm run build
 ./target/release/meowd serve    # or: scripts/meowai setup && scripts/meowai start
 
-# 2. Open http://127.0.0.1:8787  (the daemon serves the UI it was built next to)
+# 2. Open http://127.0.0.1:18787  (the daemon serves the UI it was built next to)
 ```
 
 Or use the CLI wrapper `scripts/meowai` (put `scripts/` on your `PATH`, or symlink `meowai`):
@@ -47,20 +47,20 @@ meowai ask "Explain KV caching in one paragraph."
 meowai doctor
 ```
 
-> Development tip: the default port is `8787`. Set `MEOWAI_BIND=127.0.0.1:18787` if something else uses it.
+> Development tip: the default port is `18787` (chosen to avoid clashing with common local services). Override it with `MEOWAI_BIND=127.0.0.1:<port>` if something else uses it.
 > In a repo checkout, the debug daemon stores data in `.meowai/`; release builds use `~/.meowai/`.
 
 ### Point your existing tools at MeowAI
 
 ```bash
-export OPENAI_BASE_URL=http://127.0.0.1:8787/v1
+export OPENAI_BASE_URL=http://127.0.0.1:18787/v1
 export OPENAI_API_KEY=mk_...          # create one with `meowai keys create`, or from the UI
 ```
 
 Works with the OpenAI SDKs, OpenCode, Continue, Cline, Aider, curl, and anything else that speaks the OpenAI HTTP API.
 
 ```bash
-curl http://127.0.0.1:8787/v1/chat/completions \
+curl http://127.0.0.1:18787/v1/chat/completions \
   -H "Authorization: Bearer $MEOWAI_API_KEY" -H "Content-Type: application/json" \
   -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
@@ -173,7 +173,15 @@ npm install
 npm run typecheck                          # strict TypeScript
 npm run dev                                # Vite dev server proxy → daemon
 npm run build                              # builds apps/web/dist, served by meowd
-npm run dev:desktop                        # Tauri (requires Rust + Tauri CLI)
+npm run dev:desktop                        # Tauri dev window (requires Rust + Tauri CLI)
+npm run build:desktop                      # self-contained .app + .dmg (bundles meowd, UI, llama-server)
+```
+
+`build:desktop` runs [`scripts/build-desktop.sh`](scripts/build-desktop.sh): it compiles `meowd` in release, stages it as the Tauri sidecar (`binaries/meowd-<triple>`), stages the pinned `llama.cpp` runtime under `resources/llama/`, builds the web UI, and bundles everything. The desktop shell unpacks the runtime into `~/.meowai/bin/llama` on first launch (so the single accountable root still holds every file) and starts `meowd` on `127.0.0.1:18787`. On macOS the results land in `apps/desktop/src-tauri/target/release/bundle/`:
+
+```
+bundle/macos/MeowAI.app
+bundle/dmg/MeowAI_0.1.0_aarch64.dmg
 ```
 
 Layout:
@@ -182,9 +190,10 @@ Layout:
 crates/meow-core/       library: config, db, hardware, gguf, fit, inventory, keys, hub, engine, server
 crates/meowd/           daemon binary + CLI
 apps/web/               React 19 + Vite UI (built and served by meowd)
-apps/desktop/           Tauri v2 desktop shell (optional)
+apps/desktop/           Tauri v2 desktop shell + bundled runtime sidecar (optional)
 scripts/meowai          bash CLI wrapper
 scripts/bootstrap-llama.sh
+scripts/build-desktop.sh
 docs/                   architecture, API reference, extending, roadmap
 .github/workflows/      CI
 ```
