@@ -999,14 +999,34 @@ fn is_runnable_gguf(filename: &str) -> bool {
     if !lower.ends_with(".gguf") {
         return false;
     }
-    let base = lower.rsplit('/').next().unwrap_or(&lower);
-    // LoRA adapters are shipped as .gguf too, but they are add-ons rather than
-    // standalone chat models. Never offer them as a downloadable variant.
-    if base.contains("lora") || base.contains("adapter") {
+    let parts: Vec<&str> = lower.split('/').collect();
+    let base = parts.last().copied().unwrap_or(lower.as_str());
+    // Companion artifacts that live in dedicated folders (speculative draft
+    // heads / drafters, Engram / input tables, projectors, LoRA adapters) are
+    // never standalone chat models.
+    const AUX_DIRS: &[&str] = &[
+        "dflash", "dflash2", "engram", "mtp", "draft", "drafts", "mmproj", "lora", "loras", "adapter", "adapters",
+        "cvec",
+    ];
+    if parts[..parts.len().saturating_sub(1)]
+        .iter()
+        .any(|d| AUX_DIRS.contains(d))
+    {
         return false;
     }
-    // Vision projectors are companions, not standalone chat models.
-    !(base.contains("mmproj") || base.contains("projector") || base.starts_with("consolidated"))
+    // LoRA adapters, projectors, calibration datasets and dense-only probes are
+    // shipped as .gguf too, but they are add-ons rather than models.
+    const AUX_SUBSTR: &[&str] = &["lora", "adapter", "mmproj", "projector", "imatrix", "denseonly"];
+    if AUX_SUBSTR.iter().any(|s| base.contains(s)) {
+        return false;
+    }
+    // Speculative draft heads (mtp-*), swappable Engram tables (engram-*) and
+    // control vectors (cvec-*) use the main model as a prefix.
+    const AUX_PREFIX: &[&str] = &[
+        "mtp-", "mtp_", "engram-", "engram_", "dflash-", "dflash_", "dflash2-", "dflash2_", "imatrix-",
+        "imatrix_", "cvec-", "cvec_", "consolidated",
+    ];
+    !AUX_PREFIX.iter().any(|p| base.starts_with(p))
 }
 
 pub fn variant_key_for(filename: &str) -> String {
@@ -1171,6 +1191,38 @@ mod tests {
         assert_eq!(detail.variants[0].files.len(), 2);
         assert_eq!(detail.variants[0].total_bytes, 300);
         assert_eq!(detail.variants[0].files[0].sha256.as_deref(), Some("aa"));
+    }
+
+    #[test]
+    fn filters_auxiliary_gguf_companions() {
+        // Real companion artifacts seen in Qwen4 uncensored repos: draft heads
+        // (mtp-*, dflash2/), swappable Engram tables (engram/), control vectors,
+        // dense-only probes, calibration datasets and LoRA adapters.
+        for aux in [
+            "mtp-Qwen4-35B-A3B-Heretic-Q4_K_M.gguf",
+            "mtp-Qwen4-35B-A3B-UNCENSORED.Q8_0.gguf",
+            "dflash2/Qwen4-35B-A3B-dflash2-Q8_0.gguf",
+            "dflash/drafter-f16.gguf",
+            "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf",
+            "mtp/draft.gguf",
+            "Qwen4-35B-A3B-Heretic-V2-DenseOnly.gguf",
+            "imatrix-Qwen4-35B-A3B-Heretic.gguf",
+            "cvec/qwen4-steer.gguf",
+            "consolidated-Qwen4-35B-A3B.gguf",
+            "Qwen4-35B-A3B-abliterated-P3-LoRA-r2-F16.gguf",
+            "mmproj-BF16.gguf",
+            "lora/adapter.gguf",
+        ] {
+            assert!(!is_runnable_gguf(aux), "{aux} must be filtered out");
+        }
+        for real in [
+            "Qwen4-35B-A3B-IQ2_XXS.gguf",
+            "Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf",
+            "UD-IQ2_XS/Qwen4-35B-A3B-abliterated-UD-IQ2_XS-00001-of-00002.gguf",
+            "BF16/DeepSeek-V4.1-Flash-1214-BF16-00001-of-00009.gguf",
+        ] {
+            assert!(is_runnable_gguf(real), "{real} must stay selectable");
+        }
     }
 
     #[test]
