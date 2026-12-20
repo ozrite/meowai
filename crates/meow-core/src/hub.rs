@@ -5,9 +5,12 @@
 //! SQLite records the expected size/hash, progress, status, and shard group.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -18,7 +21,7 @@ use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -423,18 +426,50 @@ impl Hub {
                 self.mark_interrupted(&a, "Cancelled; partial kept for resume")?;
                 return Ok(());
             }
-            match self.download_one(&a, token).await {
-                Ok(()) => {}
-                Err(DownloadError::Cancelled) => {
-                    self.mark_interrupted(&a, "Cancelled; partial kept for resume")?;
-                    return Ok(());
-                }
-                Err(DownloadError::Other(e)) => {
-                    self.patch(&a, |x| {
-                        x.status = STATUS_FAILED.into();
-                        x.error = Some(e.to_string());
-                    })?;
-                    return Err(e);
+            let mut attempt = 0u32;
+            loop {
+                attempt += 1;
+                match self.download_one(&a, token).await {
+                    Ok(()) => break,
+                    Err(DownloadError::Cancelled) => {
+                        self.mark_interrupted(&a, "Cancelled; partial kept for resume")?;
+                        return Ok(());
+                    }
+                    Err(DownloadError::Other(e)) => {
+                        let msg = e.to_string();
+                        let fatal = msg.contains("unauthorized")
+                            || msg.contains("SHA-256 mismatch")
+                            || msg.contains("rejected resume range");
+                        if fatal || attempt >= MAX_DOWNLOAD_ATTEMPTS {
+                            self.patch(&a, |x| {
+                                x.status = STATUS_FAILED.into();
+                                x.error = Some(msg);
+                            })?;
+                            return Err(e);
+                        }
+                        // Transient network or server hiccup: stay in the
+                        // "downloading" state and resume from what is already
+                        // on disk instead of failing the whole download.
+                        tracing::warn!(
+                            group = %group_id,
+                            file = %a.filename,
+                            attempt,
+                            error = %msg,
+                            "download interrupted; retrying from partial"
+                        );
+                        self.patch(&a, |x| {
+                            x.status = STATUS_DOWNLOADING.into();
+                            x.error = None;
+                        })?;
+                        let wait = Duration::from_secs((1u64 << (attempt - 1).min(3)).min(8));
+                        tokio::select! {
+                            _ = token.cancelled() => {
+                                self.mark_interrupted(&a, "Cancelled; partial kept for resume")?;
+                                return Ok(());
+                            }
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                    }
                 }
             }
         }
@@ -524,7 +559,12 @@ impl Hub {
             }
         }
 
-        if expected.map(|e| e == offset).unwrap_or(false) && offset > 0 {
+        // A `.part` file whose length matches the expected size is only
+        // complete for legacy sequential downloads. Parallel downloads
+        // pre-size the file to the full length, so when the chunk journal is
+        // present the file is resumable, not finished.
+        let has_journal = tokio::fs::metadata(part_state_path(&part_path)).await.is_ok();
+        if expected.map(|e| e == offset).unwrap_or(false) && offset > 0 && !has_journal {
             self.patch(a, |x| {
                 x.status = STATUS_VERIFYING.into();
                 x.error = None;
@@ -534,6 +574,27 @@ impl Hub {
             return self
                 .verify_and_promote(a, &part_path, &final_path, true)
                 .await;
+        }
+
+        // Large files with a known size use the parallel ranged downloader.
+        // On servers that ignore Range requests it reports Fallback and the
+        // plain single-stream code below takes over.
+        if let Some(total) = expected {
+            let connections = download_connections();
+            if connections > 1 && total >= PARALLEL_MIN_BYTES {
+                match self
+                    .download_parallel(a, &part_path, total, token, connections)
+                    .await
+                {
+                    Ok(ParallelOutcome::Done) => return Ok(()),
+                    Ok(ParallelOutcome::Fallback) => {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        let _ = tokio::fs::remove_file(part_state_path(&part_path)).await;
+                        offset = 0;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         }
 
         self.patch(a, |x| {
@@ -700,6 +761,420 @@ impl Hub {
             .await
     }
 
+    /// Parallel, independently-resumable ranged download.
+    ///
+    /// Large files are split into fixed-size chunks fetched over several
+    /// connections at once. Completed chunk indices are journaled to a
+    /// `<artifact>.part.json` sidecar so pausing, cancelling or a crash only
+    /// costs the chunks that were in flight. Servers that ignore Range requests
+    /// (HTTP 200 instead of 206) make this return `Fallback` so the caller can
+    /// use the plain single-stream path.
+    async fn download_parallel(
+        &self,
+        a: &Artifact,
+        part_path: &Path,
+        total: u64,
+        token: &CancellationToken,
+        connections: usize,
+    ) -> Result<ParallelOutcome, DownloadError> {
+        let chunk = PARALLEL_CHUNK_BYTES;
+        let chunk_count = total.div_ceil(chunk) as u32;
+        let state_path = part_state_path(part_path);
+
+        // Restore completed chunks from the sidecar journal when it matches.
+        let mut completed: HashSet<u32> = HashSet::new();
+        let mut done_initial: u64 = 0;
+        if let Ok(raw) = tokio::fs::read_to_string(&state_path).await {
+            if let Ok(saved) = serde_json::from_str::<PartState>(&raw) {
+                if saved.chunk_bytes == chunk && saved.total_bytes == total {
+                    for idx in saved.completed {
+                        if idx < chunk_count && completed.insert(idx) {
+                            let start = idx as u64 * chunk;
+                            done_initial += chunk.min(total - start);
+                        }
+                    }
+                }
+            }
+        }
+        // Never trust a journal whose `.part` file is gone or truncated.
+        if !completed.is_empty() {
+            match tokio::fs::metadata(part_path).await {
+                Ok(m) if m.len() >= total => {}
+                _ => {
+                    completed.clear();
+                    done_initial = 0;
+                    let _ = tokio::fs::remove_file(&state_path).await;
+                }
+            }
+        }
+        // Migrate a legacy single-stream partial (no journal): its bytes were
+        // written sequentially from offset 0, so every fully covered chunk is
+        // intact and can be kept. A file already at full length without a
+        // journal cannot be trusted (it may be pre-sized zeros), so restart it.
+        if completed.is_empty() {
+            if let Ok(meta) = tokio::fs::metadata(part_path).await {
+                if meta.len() >= total {
+                    let _ = tokio::fs::remove_file(part_path).await;
+                } else if meta.len() > 0 {
+                    let full_chunks = (meta.len() / chunk).min(total / chunk) as u32;
+                    if full_chunks > 0 {
+                        for idx in 0..full_chunks {
+                            if completed.insert(idx) {
+                                done_initial += chunk.min(total - idx as u64 * chunk);
+                            }
+                        }
+                    } else {
+                        let _ = tokio::fs::remove_file(part_path).await;
+                    }
+                }
+            }
+        }
+        if let Some(parent) = part_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| DownloadError::Other(e.into()))?;
+        }
+        // Journal the current state *before* pre-sizing the file, so a crash
+        // right after pre-sizing never looks like a complete/legacy partial.
+        let mut initial: Vec<u32> = completed.iter().copied().collect();
+        initial.sort_unstable();
+        write_journal(&state_path, chunk, total, &initial).await;
+        // Pre-size the file so workers can write at arbitrary offsets.
+        {
+            let file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(part_path)
+                .await
+                .map_err(|e| DownloadError::Other(e.into()))?;
+            file.set_len(total)
+                .await
+                .map_err(|e| DownloadError::Other(e.into()))?;
+        }
+        self.patch(a, |x| {
+            x.status = STATUS_DOWNLOADING.into();
+            x.error = None;
+            x.downloaded_bytes = done_initial;
+            x.expected_bytes = Some(total);
+        })
+        .map_err(DownloadError::Other)?;
+
+        if done_initial >= total {
+            let _ = tokio::fs::remove_file(&state_path).await;
+            self.patch(a, |x| {
+                x.status = STATUS_VERIFYING.into();
+                x.downloaded_bytes = total;
+                x.error = None;
+            })
+            .map_err(DownloadError::Other)?;
+            let final_path = self
+                .config
+                .safe_rel_path(&a.rel_path)
+                .map_err(DownloadError::Other)?;
+            return self
+                .verify_and_promote(a, part_path, &final_path, true)
+                .await
+                .map(|_| ParallelOutcome::Done);
+        }
+
+        let run_token = token.child_token();
+        let next_idx = Arc::new(AtomicU32::new(0));
+        let done_bytes = Arc::new(AtomicU64::new(done_initial));
+        let extra_bytes = Arc::new(AtomicU64::new(0));
+        let fallback = Arc::new(AtomicBool::new(false));
+        let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let completed = Arc::new(Mutex::new(completed));
+        let journal_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        // Periodic ledger updates while workers stream bytes.
+        let stop_report = CancellationToken::new();
+        let reporter = {
+            let db = self.db.clone();
+            let aid = a.id.clone();
+            let done = done_bytes.clone();
+            let extra = extra_bytes.clone();
+            let stop = stop_report.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(700)) => {
+                            let progress = done
+                                .load(Ordering::Relaxed)
+                                .saturating_add(extra.load(Ordering::Relaxed))
+                                .min(total);
+                            if let Ok(Some(mut cur)) = db.get_artifact(&aid) {
+                                if cur.downloaded_bytes != progress
+                                    || cur.status != STATUS_DOWNLOADING
+                                {
+                                    cur.downloaded_bytes = progress;
+                                    cur.status = STATUS_DOWNLOADING.into();
+                                    cur.updated_at = now_secs();
+                                    let _ = db.save_artifact(&cur);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let mut handles = Vec::with_capacity(connections);
+        for _ in 0..connections {
+            let http = self.http.clone();
+            let hf_token = self.hf_token.clone();
+            let url = a.url.clone();
+            let filename = a.filename.clone();
+            let part_path = part_path.to_path_buf();
+            let state_path = state_path.clone();
+            let run_token = run_token.clone();
+            let next_idx = next_idx.clone();
+            let done_bytes = done_bytes.clone();
+            let extra_bytes = extra_bytes.clone();
+            let fallback = fallback.clone();
+            let failure = failure.clone();
+            let completed = completed.clone();
+            let journal_lock = journal_lock.clone();
+            handles.push(tokio::spawn(async move {
+                let mut file = match tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&part_path)
+                    .await
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        *failure.lock() = Some(format!("opening partial file: {e}"));
+                        run_token.cancel();
+                        return;
+                    }
+                };
+                loop {
+                    if run_token.is_cancelled() {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= chunk_count {
+                        break;
+                    }
+                    if completed.lock().contains(&idx) {
+                        continue;
+                    }
+                    let start = idx as u64 * chunk;
+                    let end = (start + chunk).min(total) - 1; // inclusive
+                    let want = end - start + 1;
+                    let mut attempt = 0u32;
+                    'chunk: loop {
+                        attempt += 1;
+                        let mut req = http
+                            .get(&url)
+                            .header(header::RANGE, format!("bytes={start}-{end}"));
+                        if let Some(t) = &hf_token {
+                            req = req.bearer_auth(t);
+                        }
+                        let resp = tokio::select! {
+                            _ = run_token.cancelled() => break 'chunk,
+                            r = req.send() => r,
+                        };
+                        let resp = match resp {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if attempt < 4 && !run_token.is_cancelled() {
+                                    tokio::time::sleep(Duration::from_millis(400 * attempt as u64))
+                                        .await;
+                                    continue 'chunk;
+                                }
+                                if !run_token.is_cancelled() {
+                                    *failure.lock() =
+                                        Some(format!("chunk {idx} of {filename}: {e}"));
+                                    run_token.cancel();
+                                }
+                                break 'chunk;
+                            }
+                        };
+                        let status = resp.status();
+                        if status == StatusCode::PARTIAL_CONTENT {
+                            // good
+                        } else if status.is_success() {
+                            // Server ignored Range: fall back to single stream.
+                            fallback.store(true, Ordering::Relaxed);
+                            run_token.cancel();
+                            break 'chunk;
+                        } else if status == StatusCode::UNAUTHORIZED
+                            || status == StatusCode::FORBIDDEN
+                        {
+                            *failure.lock() = Some(format!(
+                                "download unauthorized (HTTP {}). Set HF_TOKEN if this repository is gated.",
+                                status.as_u16()
+                            ));
+                            run_token.cancel();
+                            break 'chunk;
+                        } else if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                            *failure.lock() = Some(format!(
+                                "server rejected range for chunk {idx} of {filename}"
+                            ));
+                            run_token.cancel();
+                            break 'chunk;
+                        } else if attempt < 4
+                            && (status.is_server_error()
+                                || status == StatusCode::TOO_MANY_REQUESTS)
+                        {
+                            tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                            continue 'chunk;
+                        } else {
+                            *failure.lock() = Some(format!(
+                                "download failed with HTTP {} for {filename}",
+                                status.as_u16()
+                            ));
+                            run_token.cancel();
+                            break 'chunk;
+                        }
+
+                        if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
+                            *failure.lock() = Some(format!("seeking partial file: {e}"));
+                            run_token.cancel();
+                            break 'chunk;
+                        }
+                        let mut stream = resp.bytes_stream();
+                        let mut got = 0u64;
+                        let mut local_extra = 0u64;
+                        let mut stream_err: Option<String> = None;
+                        loop {
+                            let next = tokio::select! {
+                                _ = run_token.cancelled() => {
+                                    extra_bytes.fetch_sub(local_extra, Ordering::Relaxed);
+                                    break 'chunk;
+                                }
+                                n = stream.next() => n,
+                            };
+                            match next {
+                                Some(Ok(bytes)) => {
+                                    if let Err(e) = file.write_all(&bytes).await {
+                                        extra_bytes.fetch_sub(local_extra, Ordering::Relaxed);
+                                        *failure.lock() =
+                                            Some(format!("writing partial file: {e}"));
+                                        run_token.cancel();
+                                        break 'chunk;
+                                    }
+                                    let len = bytes.len() as u64;
+                                    got += len;
+                                    local_extra += len;
+                                    extra_bytes.fetch_add(len, Ordering::Relaxed);
+                                    if got > want {
+                                        extra_bytes.fetch_sub(local_extra, Ordering::Relaxed);
+                                        *failure.lock() = Some(format!(
+                                            "server sent more data than requested for chunk {idx} of {filename}"
+                                        ));
+                                        run_token.cancel();
+                                        break 'chunk;
+                                    }
+                                }
+                                Some(Err(e)) => {
+                                    stream_err = Some(e.to_string());
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                        extra_bytes.fetch_sub(local_extra, Ordering::Relaxed);
+                        if let Some(e) = stream_err {
+                            if attempt < 4 && !run_token.is_cancelled() {
+                                tokio::time::sleep(Duration::from_millis(400 * attempt as u64))
+                                    .await;
+                                continue 'chunk;
+                            }
+                            if !run_token.is_cancelled() {
+                                *failure.lock() = Some(format!("chunk {idx} of {filename}: {e}"));
+                                run_token.cancel();
+                            }
+                            break 'chunk;
+                        }
+                        if run_token.is_cancelled() {
+                            break 'chunk;
+                        }
+                        if got == want {
+                            if let Err(e) = file.flush().await {
+                                *failure.lock() = Some(format!("flushing partial file: {e}"));
+                                run_token.cancel();
+                                break 'chunk;
+                            }
+                            // Mark the chunk complete and journal it for resume.
+                            if completed.lock().insert(idx) {
+                                let _journal = journal_lock.lock().await;
+                                let mut snapshot: Vec<u32> =
+                                    completed.lock().iter().copied().collect();
+                                snapshot.sort_unstable();
+                                write_journal(&state_path, chunk, total, &snapshot).await;
+                            }
+                            done_bytes.fetch_add(want, Ordering::Relaxed);
+                            break 'chunk;
+                        }
+                        // Short read: retry this chunk from its start.
+                        if attempt < 4 && !run_token.is_cancelled() {
+                            tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+                            continue 'chunk;
+                        }
+                        if !run_token.is_cancelled() {
+                            *failure.lock() = Some(format!(
+                                "short read for chunk {idx} of {filename}: got {got} of {want} bytes"
+                            ));
+                            run_token.cancel();
+                        }
+                        break 'chunk;
+                    }
+                }
+                let _ = file.flush().await;
+            }));
+        }
+
+        for h in handles {
+            let _ = h.await;
+        }
+        stop_report.cancel();
+        let _ = reporter.await;
+
+        // Persist the honest resume position (completed chunks only).
+        let settled = done_bytes.load(Ordering::Relaxed).min(total);
+        let _ = self.patch(a, |x| {
+            x.downloaded_bytes = settled;
+            x.status = STATUS_DOWNLOADING.into();
+        });
+
+        if fallback.load(Ordering::Relaxed) {
+            let _ = tokio::fs::remove_file(&state_path).await;
+            return Ok(ParallelOutcome::Fallback);
+        }
+        if token.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        if let Some(err) = failure.lock().clone() {
+            return Err(DownloadError::Other(anyhow!(err)));
+        }
+        if settled < total {
+            return Err(DownloadError::Other(anyhow!(
+                "download incomplete for {}: {settled} of {total} bytes",
+                a.filename
+            )));
+        }
+        if let Ok(f) = tokio::fs::OpenOptions::new().write(true).open(part_path).await {
+            let _ = f.sync_data().await;
+        }
+        let _ = tokio::fs::remove_file(&state_path).await;
+        self.patch(a, |x| {
+            x.status = STATUS_VERIFYING.into();
+            x.downloaded_bytes = total;
+            x.error = None;
+        })
+        .map_err(DownloadError::Other)?;
+        let final_path = self
+            .config
+            .safe_rel_path(&a.rel_path)
+            .map_err(DownloadError::Other)?;
+        self.verify_and_promote(a, part_path, &final_path, true)
+            .await
+            .map(|_| ParallelOutcome::Done)
+    }
+
     async fn verify_and_promote(
         &self,
         a: &Artifact,
@@ -760,6 +1235,7 @@ impl Hub {
                 .await
                 .map_err(|e| DownloadError::Other(e.into()))?;
         }
+        let _ = tokio::fs::remove_file(part_state_path(part_path)).await;
         let now = now_secs();
         self.patch(a, |x| {
             x.status = STATUS_READY.into();
@@ -770,6 +1246,57 @@ impl Hub {
         .map_err(DownloadError::Other)?;
         Ok(())
     }
+}
+
+/// Files at least this large are fetched with parallel ranged connections.
+const PARALLEL_MIN_BYTES: u64 = 16 * 1024 * 1024;
+/// How many times a transient download failure is retried (resuming each time).
+const MAX_DOWNLOAD_ATTEMPTS: u32 = 10;
+/// Size of each independently-resumable range chunk.
+const PARALLEL_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
+/// Default number of parallel connections for large downloads.
+const PARALLEL_DEFAULT_CONNECTIONS: usize = 24;
+
+fn download_connections() -> usize {
+    std::env::var("MEOWAI_DOWNLOAD_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 32))
+        .unwrap_or(PARALLEL_DEFAULT_CONNECTIONS)
+}
+
+/// Journal that records which ranged chunks of a `.part` file are complete.
+fn part_state_path(part_path: &Path) -> PathBuf {
+    let mut s = part_path.as_os_str().to_os_string();
+    s.push(".json");
+    PathBuf::from(s)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PartState {
+    chunk_bytes: u64,
+    total_bytes: u64,
+    completed: Vec<u32>,
+}
+
+async fn write_journal(path: &Path, chunk: u64, total: u64, completed: &[u32]) {
+    let snapshot = PartState {
+        chunk_bytes: chunk,
+        total_bytes: total,
+        completed: completed.to_vec(),
+    };
+    if let Ok(json) = serde_json::to_vec(&snapshot) {
+        let tmp = path.with_extension("json.tmp");
+        if tokio::fs::write(&tmp, json).await.is_ok() {
+            let _ = tokio::fs::rename(&tmp, path).await;
+        }
+    }
+}
+
+enum ParallelOutcome {
+    Done,
+    Fallback,
 }
 
 enum DownloadError {

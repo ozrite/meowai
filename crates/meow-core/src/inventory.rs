@@ -116,12 +116,18 @@ pub fn stats_of(artifacts: &[Artifact], config: &Config) -> InventoryStats {
         }
         let part = config.downloads_dir().join(format!("{}.part", a.id));
         if let Ok(meta) = fs::metadata(&part) {
-            stats.partial_bytes = stats.partial_bytes.saturating_add(meta.len());
+            // Parallel downloads pre-size `.part` to the full length, so count
+            // only the bytes the ledger says were actually downloaded.
+            let accounted = a.downloaded_bytes.min(meta.len());
+            stats.partial_bytes = stats.partial_bytes.saturating_add(accounted);
         }
-        if a.kind == "model" && a.status == STATUS_READY {
-            let path = config.home.join(&a.rel_path);
-            let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            stats.model_bytes = stats.model_bytes.saturating_add(len);
+        if a.kind == "model" {
+            stats.model_count += 1;
+            if a.status == STATUS_READY {
+                let path = config.home.join(&a.rel_path);
+                let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                stats.model_bytes = stats.model_bytes.saturating_add(len);
+            }
         }
         if a.kind == "runtime" && a.status == STATUS_READY {
             let path = config.home.join(&a.rel_path);
@@ -152,8 +158,47 @@ fn matches_expected(len: u64, artifact: &Artifact) -> bool {
     artifact.expected_bytes.map(|e| e == len).unwrap_or(true)
 }
 
-/// Reconcile DB records with files on disk. Safe to call at startup and at any time.
+/// Bytes of a `.part` file that are known to be downloaded. Parallel downloads
+/// pre-size `.part` to the full length and journal completed chunks in a
+/// `<part>.json` sidecar, so the file length alone would over-report progress.
+pub fn part_progress_bytes(part_path: &Path, part_len: u64, expected: Option<u64>) -> u64 {
+    let mut state = part_path.as_os_str().to_os_string();
+    state.push(".json");
+    if let Ok(raw) = fs::read_to_string(std::path::PathBuf::from(state)) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let chunk = v.get("chunkBytes").and_then(|x| x.as_u64()).unwrap_or(0);
+            let total = v.get("totalBytes").and_then(|x| x.as_u64()).unwrap_or(0);
+            if chunk > 0 && total > 0 && expected.map(|e| e == total).unwrap_or(true) {
+                let mut done = 0u64;
+                if let Some(arr) = v.get("completed").and_then(|x| x.as_array()) {
+                    for item in arr {
+                        if let Some(idx) = item.as_u64() {
+                            let start = idx.saturating_mul(chunk);
+                            if start < total {
+                                done = done.saturating_add(chunk.min(total - start));
+                            }
+                        }
+                    }
+                }
+                return done.min(part_len);
+            }
+        }
+    }
+    part_len
+}
+
+/// Reconcile DB records with files on disk. Safe to call at startup.
 pub fn reconcile(config: &Config, db: &Db) -> Result<ReconcileSummary> {
+    reconcile_with_active(config, db, &HashSet::new())
+}
+
+/// Reconcile DB records with files on disk, leaving artifacts whose download
+/// group is currently active (being written by a hub worker) untouched.
+pub fn reconcile_with_active(
+    config: &Config,
+    db: &Db,
+    active_groups: &HashSet<String>,
+) -> Result<ReconcileSummary> {
     config.ensure_dirs()?;
     let now = now_secs();
     let mut summary = ReconcileSummary::default();
@@ -161,6 +206,17 @@ pub fn reconcile(config: &Config, db: &Db) -> Result<ReconcileSummary> {
 
     for mut a in artifacts {
         let original = a.clone();
+        // An in-flight download worker owns this record and its `.part` file.
+        // Reconciling it here would wrongly mark it interrupted and overwrite
+        // the live progress that the worker is reporting.
+        if a.kind == "model"
+            && a.group_id
+                .as_ref()
+                .map(|g| active_groups.contains(g))
+                .unwrap_or(false)
+        {
+            continue;
+        }
         let final_path = config.home.join(&a.rel_path);
         let part_path = config.downloads_dir().join(format!("{}.part", a.id));
         let final_meta = fs::metadata(&final_path).ok();
@@ -200,7 +256,7 @@ pub fn reconcile(config: &Config, db: &Db) -> Result<ReconcileSummary> {
                     } else if let Some(len) = part_len {
                         a.status = STATUS_INTERRUPTED.to_string();
                         a.error = Some("Partial download is resumable".to_string());
-                        a.downloaded_bytes = len;
+                        a.downloaded_bytes = part_progress_bytes(&part_path, len, a.expected_bytes);
                     }
                 }
                 STATUS_DOWNLOADING | STATUS_PENDING | STATUS_VERIFYING | STATUS_INTERRUPTED
@@ -224,12 +280,15 @@ pub fn reconcile(config: &Config, db: &Db) -> Result<ReconcileSummary> {
                         );
                     }
                     if let Some(len) = part_len {
+                        let accounted = part_progress_bytes(&part_path, len, a.expected_bytes);
                         if matches_expected(len, &a) || a.expected_bytes.is_none() {
-                            a.downloaded_bytes = len;
+                            a.downloaded_bytes = accounted;
                         } else if len > a.expected_bytes.unwrap_or(u64::MAX) {
                             a.status = STATUS_FAILED.to_string();
                             a.error = Some("Partial file is larger than the expected size; retry will restart it".into());
-                            a.downloaded_bytes = len;
+                            a.downloaded_bytes = accounted;
+                        } else {
+                            a.downloaded_bytes = accounted;
                         }
                     }
                 }
@@ -394,7 +453,10 @@ pub fn orphan_partials(config: &Config, artifacts: &[Artifact]) -> Vec<OrphanFil
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if let Some(stem) = name.strip_suffix(".part") {
+            let orphan_stem = name
+                .strip_suffix(".part")
+                .or_else(|| name.strip_suffix(".part.json"));
+            if let Some(stem) = orphan_stem {
                 if !known.contains(stem) {
                     if let Ok(meta) = fs::metadata(&path) {
                         if meta.is_file() {
@@ -463,6 +525,10 @@ pub fn remove_model_group(config: &Config, db: &Db, group_id: &str) -> Result<Ve
         let part = config.downloads_dir().join(format!("{}.part", a.id));
         if part.exists() {
             let _ = fs::remove_file(&part);
+        }
+        let part_state = config.downloads_dir().join(format!("{}.part.json", a.id));
+        if part_state.exists() {
+            let _ = fs::remove_file(&part_state);
         }
         db.delete_artifact(&a.id)?;
         // Remove now-empty repo folders so deletions leave no dangling directories.
@@ -551,8 +617,17 @@ pub fn llama_version(path: &Path) -> Option<String> {
 }
 
 pub fn doctor(config: &Config, db: &Db) -> Result<DoctorReport> {
+    doctor_with_active(config, db, &HashSet::new())
+}
+
+/// Health report that does not disturb downloads that are actively running.
+pub fn doctor_with_active(
+    config: &Config,
+    db: &Db,
+    active_groups: &HashSet<String>,
+) -> Result<DoctorReport> {
     config.ensure_dirs()?;
-    let reconcile_summary = reconcile(config, db)?;
+    let reconcile_summary = reconcile_with_active(config, db, active_groups)?;
     let artifacts = db.list_artifacts(None)?;
     let stats = stats_of(&artifacts, config);
     let orphans = orphan_partials(config, &artifacts);
@@ -729,5 +804,70 @@ mod tests {
         let b = stable_id("art_", "hub::repo::file.gguf");
         assert_eq!(a, b);
         assert_eq!(a.len(), 4 + 16);
+    }
+
+    #[test]
+    fn reconcile_leaves_active_downloads_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::with_home(tmp.path().join("home"));
+        cfg.ensure_dirs().unwrap();
+        let db = Db::open(&cfg.db_path()).unwrap();
+        let now = now_secs();
+        std::fs::write(cfg.downloads_dir().join("art_active.part"), vec![1u8; 4096]).unwrap();
+        let art = Artifact {
+            id: "art_active".into(),
+            kind: "model".into(),
+            source: "hub".into(),
+            repo_id: Some("org/repo".into()),
+            filename: "model.gguf".into(),
+            name: "Active model".into(),
+            rel_path: "models/org/repo/model.gguf".into(),
+            url: "https://example.invalid/model.gguf".into(),
+            expected_bytes: Some(8192),
+            downloaded_bytes: 4096,
+            sha256: None,
+            status: STATUS_DOWNLOADING.into(),
+            error: None,
+            group_id: Some("mdl_active".into()),
+            group_order: 0,
+            shard_index: None,
+            shard_total: None,
+            variant: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+        };
+        db.save_artifact(&art).unwrap();
+
+        // While the group is active the reconciler must not touch the record.
+        let mut active = HashSet::new();
+        active.insert("mdl_active".to_string());
+        reconcile_with_active(&cfg, &db, &active).unwrap();
+        let after = db.get_artifact("art_active").unwrap().unwrap();
+        assert_eq!(after.status, STATUS_DOWNLOADING);
+        assert_eq!(after.downloaded_bytes, 4096);
+
+        // Once the worker is gone, the same record is reported as interrupted.
+        reconcile_with_active(&cfg, &db, &HashSet::new()).unwrap();
+        let after = db.get_artifact("art_active").unwrap().unwrap();
+        assert_eq!(after.status, STATUS_INTERRUPTED);
+        assert_eq!(after.downloaded_bytes, 4096);
+    }
+
+    #[test]
+    fn part_progress_reads_parallel_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("art_x.part");
+        let total = 32 * 3 + 100; // 3 chunks of 32 bytes + tail
+        std::fs::write(&part, vec![0u8; total as usize]).unwrap();
+        // No journal: the raw length is the best we know.
+        assert_eq!(part_progress_bytes(&part, total, Some(total)), total);
+        // Journal: only completed chunks count.
+        std::fs::write(
+            tmp.path().join("art_x.part.json"),
+            format!(r#"{{"chunkBytes":32,"totalBytes":{total},"completed":[0,2]}}"#),
+        )
+        .unwrap();
+        assert_eq!(part_progress_bytes(&part, total, Some(total)), 64);
     }
 }

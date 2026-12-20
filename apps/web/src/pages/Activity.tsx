@@ -64,6 +64,24 @@ export default function ActivityPage({ ctx }: { ctx: AppCtx }) {
   const artifacts = inventory?.artifacts ?? [];
   const orphanPartials = doctor?.orphanPartials ?? inventory?.orphanPartials ?? [];
   const incompleteGroups = doctor?.incompleteGroups ?? inventory?.incompleteGroups ?? [];
+  // Non-ready model files that are sitting on disk with a partial download.
+  const partialDownloads = artifacts.filter(
+    (a) => a.kind === "model" && (a.status === "failed" || a.status === "interrupted" || a.status === "missing") && a.downloadedBytes > 0,
+  );
+  const [resuming, setResuming] = useState<string | null>(null);
+  const resumeDownload = async (groupId: string, label: string) => {
+    setResuming(groupId);
+    try {
+      await api.resumeModel(groupId);
+      toast(`Resuming ${label}. Progress stays in the background.`, "ok");
+      await refresh();
+      await ctx.refresh();
+    } catch (e) {
+      toast(errText(e), "bad");
+    } finally {
+      setResuming(null);
+    }
+  };
 
   return (
     <>
@@ -115,7 +133,18 @@ export default function ActivityPage({ ctx }: { ctx: AppCtx }) {
           <>
             <div className="grid stats">
               <Stat label="Ready model files" value={String(stats.ready)} sub={formatBytes(stats.modelBytes)} />
-              <Stat label="Downloading" value={String(stats.downloading)} sub={`${formatBytes(stats.partialBytes)} partial`} />
+              <Stat
+                label="Downloading"
+                value={String(stats.downloading)}
+                sub={
+                  stats.downloading > 0
+                    ? `${formatBytes(stats.partialBytes)} received so far`
+                    : partialDownloads.length > 0
+                      ? `none active · ${partialDownloads.length} paused/failed`
+                      : "nothing in progress"
+                }
+                tone={stats.downloading === 0 && partialDownloads.length > 0 ? "warn" : undefined}
+              />
               <Stat label="Interrupted / failed / missing" value={`${stats.interrupted} / ${stats.failed} / ${stats.missing}`} sub={`${stats.pending} pending`} tone={stats.interrupted + stats.failed + stats.missing > 0 ? "warn" : undefined} />
               <Stat label="Runtime files" value={String(artifacts.filter((a) => a.kind === "runtime").length)} sub={formatBytes(stats.runtimeBytes)} />
             </div>
@@ -157,9 +186,44 @@ export default function ActivityPage({ ctx }: { ctx: AppCtx }) {
         )}
       </section>
 
-      {orphanPartials.length > 0 || incompleteGroups.length > 0 ? (
+      {partialDownloads.length > 0 || orphanPartials.length > 0 || incompleteGroups.length > 0 ? (
         <section className="section">
           <SectionTitle title="Needs attention" sub="These are recoverable: run Repair to reconcile the ledger and clean orphans, or resume from the Model Hub." />
+          {partialDownloads.length > 0 ? (
+            <div className="card" style={{ marginBottom: 12 }}>
+              <div className="card-title">Paused or failed downloads</div>
+              <div className="card-sub">Partial data is kept on disk. Resume picks up from where it stopped — nothing is re-downloaded.</div>
+              <div style={{ marginTop: 10 }}>
+                {partialDownloads.map((a) => {
+                  const total = a.expectedBytes ?? 0;
+                  const pct = total > 0 ? Math.min(100, Math.round((a.downloadedBytes / total) * 100)) : 0;
+                  const gid = a.groupId ?? "";
+                  return (
+                    <div key={a.id} style={{ padding: "9px 0", borderBottom: "1px solid var(--border)" }}>
+                      <div className="row between" style={{ gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ minWidth: 0 }}>
+                          <div className="small ellipsis"><b>{a.name}</b></div>
+                          <div className="tiny muted">
+                            {a.status === "failed" ? `Failed: ${a.error ?? "network error"}` : a.error ?? a.status} · {formatBytes(a.downloadedBytes)}
+                            {total > 0 ? ` of ${formatBytes(total)} (${pct}%)` : ""}
+                          </div>
+                        </div>
+                        {gid ? (
+                          <button
+                            className="btn primary sm"
+                            disabled={resuming !== null}
+                            onClick={() => void resumeDownload(gid, a.name)}
+                          >
+                            {resuming === gid ? "Resuming…" : "Resume download"}
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
           {incompleteGroups.length > 0 ? (
             <div className="card" style={{ marginBottom: 12 }}>
               <div className="card-title">Incomplete shard groups</div>

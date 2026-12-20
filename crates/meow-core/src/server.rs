@@ -17,6 +17,7 @@ use futures_util::StreamExt;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tower::Layer as _;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     services::{ServeDir, ServeFile},
@@ -193,6 +194,9 @@ pub fn build_router(state: AppState) -> Router {
     if let Some(dir) = web_dir {
         let index = dir.join("index.html");
         let static_svc = ServeDir::new(&dir).not_found_service(ServeFile::new(index));
+        // Always revalidate index.html so an upgraded daemon never pairs a
+        // fresh index with stale hashed asset references in the browser.
+        let static_svc = axum::middleware::from_fn(html_no_cache).layer(static_svc);
         app = app.fallback_service(static_svc);
     } else {
         app = app.fallback(root_landing);
@@ -302,6 +306,25 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
 }
 
 // ---- public pages ---------------------------------------------------------
+
+/// Static UI assets can be cached, but `index.html` must always be revalidated
+/// so an upgraded daemon never pairs a fresh index with stale hashed assets.
+async fn html_no_cache(req: Request, next: axum::middleware::Next) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    let is_html = res
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.starts_with("text/html"))
+        .unwrap_or(false);
+    if is_html {
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+    }
+    res
+}
 
 async fn root_landing() -> Html<&'static str> {
     Html(
@@ -880,7 +903,9 @@ async fn doctor_view(
     Extension(auth): Extension<AuthInfo>,
 ) -> ApiResult<Json<DoctorReport>> {
     require(&auth, "models:read")?;
-    let report = inventory::doctor(&state.config, &state.db).map_err(ApiError::internal)?;
+    let active: std::collections::HashSet<String> = state.hub.active_groups().into_iter().collect();
+    let report = inventory::doctor_with_active(&state.config, &state.db, &active)
+        .map_err(ApiError::internal)?;
     Ok(Json(report))
 }
 
@@ -889,7 +914,9 @@ async fn repair_view(
     Extension(auth): Extension<AuthInfo>,
 ) -> ApiResult<Json<Value>> {
     require(&auth, "models:download")?;
-    let reconciled = inventory::reconcile(&state.config, &state.db).map_err(ApiError::internal)?;
+    let active: std::collections::HashSet<String> = state.hub.active_groups().into_iter().collect();
+    let reconciled = inventory::reconcile_with_active(&state.config, &state.db, &active)
+        .map_err(ApiError::internal)?;
     // Remove only orphaned `.part` files inside our managed downloads folder
     // that are not referenced by any ledger row. This frees leaked disk space.
     let artifacts = state.db.list_artifacts(None).map_err(ApiError::internal)?;
@@ -1291,6 +1318,28 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
         loop {
             tick.tick().await;
             reaper_state.engine.unload_if_idle().await;
+        }
+    });
+
+    // Pick unfinished downloads back up after a daemon/app restart so an
+    // interrupted transfer never needs manual intervention.
+    let resume_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let mut groups: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for a in resume_state.db.list_artifacts(Some("model")).unwrap_or_default() {
+            if a.status == STATUS_INTERRUPTED && a.downloaded_bytes > 0 {
+                if let Some(gid) = a.group_id {
+                    groups.insert(gid);
+                }
+            }
+        }
+        for gid in groups {
+            match resume_state.hub.resume_group(&gid) {
+                Ok(true) => tracing::info!(group = %gid, "auto-resumed interrupted download"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(group = %gid, error = %e, "could not auto-resume download"),
+            }
         }
     });
 
