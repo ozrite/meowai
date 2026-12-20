@@ -303,12 +303,12 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution flow, release steps and 
 
 MeowAI is free, MIT-licensed and ad-free. Donations fund Apple Developer notarization, test hardware, model-download bandwidth and development time.
 
-- **GitHub Sponsors (primary):** [github.com/sponsors/ozrite](https://github.com/sponsors/ozrite)
-- **Buy Me a Coffee:** coming once the page is live (`buymeacoffee.com/ozrite` is not active yet — not linked on purpose)
-- **Crypto** — full list with networks and copy buttons: [`DONATE.md`](DONATE.md) · landing page [donate section](https://ozrite.github.io/meowai/#donate)
+- **Crypto (live now — see [DONATE.md](DONATE.md)):**
   - **BTC (primary):** `bc1qlhjngl4q2ccs8cxx6hcgp2mjx47efdhaxnwmt3`
   - **EVM** (Ethereum · BNB · Polygon · Arbitrum · Optimism · Base · Aurora): `0x6d49Fc067cD324315F9A9812ba88E7f839ec47A3`
   - LTC · DOGE · TRON (TRC-20) · SOL are listed in `DONATE.md`.
+- **GitHub Sponsors — muted for now:** the landing page intentionally shows a non-clickable “not active yet” note instead of a dead link until you activate your Sponsors page (own Stripe Connect account or a fiscal host chosen at signup). To enable it, set `githubSponsors` in [`site/donate.json`](site/donate.json) and uncomment `github:` in `.github/FUNDING.yml`.
+- **Buy Me a Coffee — coming later:** `buymeacoffee.com/ozrite` is not live yet, so it isn't linked.
 
 Always verify addresses in the repository itself (`DONATE.md` / `site/donate.json`), never from screenshots or DMs. Send only on the listed network.
 

@@ -4,8 +4,10 @@ MeowAI is free, MIT-licensed, and stays that way. Donations pay for Apple Develo
 
 The landing page has the same options with one-click copy buttons: **https://ozrite.github.io/meowai/#donate**
 
-## GitHub Sponsors (primary — live)
-👉 **https://github.com/sponsors/ozrite**
+## GitHub Sponsors (muted for now)
+Not linked on the landing page while the sponsor profile is inactive — `github.com/sponsors/ozrite` redirects to a regular profile, not a live Sponsors page. Crypto below is live today. When you activate GitHub Sponsors (own Stripe Connect account, or a fiscal host at signup):
+1. Put the URL (e.g. `https://github.com/sponsors/ozrite`) into `githubSponsors` in `site/donate.json` and redeploy — the landing page swaps the pending note for a live button.
+2. Uncomment `github:` in `.github/FUNDING.yml`.
 
 ## Buy Me a Coffee
 Not live yet. The planned handle is `buymeacoffee.com/ozrite` — this page is intentionally **not linked** until the account exists. (Want it enabled? Create the page and uncomment the line in `.github/FUNDING.yml` + fill `buymeacoffee` in `site/donate.json`.)

@@ -145,6 +145,17 @@
         ["💸", "PayPal", cfg.paypal],
       ];
       let hasBmc = false;
+      // GitHub Sponsors stays muted until you activate the profile: leave
+      // githubSponsors empty in donate.json (pending note only), or paste the
+      // https://github.com/sponsors/<account> URL to switch the button on.
+      const sponsors = safeHttps(cfg.githubSponsors);
+      if (sponsors) {
+        frag.append(linkButton("♥", "GitHub Sponsors", sponsors));
+      } else {
+        frag.append(
+          pending("♥", "GitHub Sponsors", "Muted for now — the sponsor profile isn't active yet. Crypto below works today."),
+        );
+      }
       for (const [icon, title, url] of links) {
         const safe = safeHttps(url);
         if (safe) {
