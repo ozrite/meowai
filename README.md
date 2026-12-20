@@ -308,7 +308,7 @@ MeowAI is free, MIT-licensed and ad-free. Donations fund Apple Developer notariz
 - **Crypto** — full list with networks and copy buttons: [`DONATE.md`](DONATE.md) · landing page [donate section](https://ozrite.github.io/meowai/#donate)
   - **BTC (primary):** `bc1qlhjngl4q2ccs8cxx6hcgp2mjx47efdhaxnwmt3`
   - **EVM** (Ethereum · BNB · Polygon · Arbitrum · Optimism · Base · Aurora): `0x6d49Fc067cD324315F9A9812ba88E7f839ec47A3`
-  - LTC · DOGE · TRON (TRC-20) · Tron EVM shadow · SOL are listed in `DONATE.md`.
+  - LTC · DOGE · TRON (TRC-20) · SOL are listed in `DONATE.md`.
 
 Always verify addresses in the repository itself (`DONATE.md` / `site/donate.json`), never from screenshots or DMs. Send only on the listed network.
 

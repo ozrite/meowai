@@ -20,7 +20,6 @@ Every address shows its coin, network, and full address together. **Send only on
 | **LTC** | Litecoin · P2PKH | `LM7NsMfvMStskgjMFBVMQHzCC7EUZkcG1o` |
 | **DOGE** | Dogecoin · P2PKH | `D6G9iqYpodKe87MgYqmWhDVTFLxAyzsFSj` |
 | **TRON** | Tron / TRC-20 | `TRz7P8GQMDs4Qhvk8ybUx28rceYA8uYnEY` |
-| **TRON-EVM** | Tron EVM shadow wallet — **different wallet from the EVM row** | `0xafadbcd03a6f0d662e20f808dab8a4b970bfe777` |
 | **SOL** | Solana payout | `gXpG5kQG6eqyo3Nb5D6mQrkD2H8VLCfQijJPZ2TtK15` |
 
 > USDT / USDC: use the EVM address for ERC-20 / BEP-20 and the Solana address for SPL transfers; Tron TRC-20 goes to the TRON address above. Memo/tag-based chains are not listed.
