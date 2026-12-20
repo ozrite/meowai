@@ -689,12 +689,22 @@ pub fn doctor_with_active(
     } else {
         "pass"
     };
+    let ready_models = artifacts
+        .iter()
+        .filter(|a| a.kind == "model" && a.status == STATUS_READY)
+        .count();
+    let runtime_ready = artifacts
+        .iter()
+        .any(|a| a.kind == "runtime" && a.status == STATUS_READY);
     checks.push(Check {
         status: artifact_status.into(),
         name: "Downloads & models".into(),
         detail: format!(
-            "{} ready, {} downloading, {} interrupted, {} failed, {} missing, {} bytes partial",
-            stats.ready,
+            "{} model file{} ready ({}), inference runtime {} · {} downloading, {} interrupted, {} failed, {} missing, {} partial",
+            ready_models,
+            if ready_models == 1 { "" } else { "s" },
+            fmt_bytes(stats.model_bytes),
+            if runtime_ready { "ready" } else { "not installed" },
             stats.downloading,
             stats.interrupted,
             stats.failed,

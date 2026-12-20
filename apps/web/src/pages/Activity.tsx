@@ -132,7 +132,11 @@ export default function ActivityPage({ ctx }: { ctx: AppCtx }) {
         ) : stats ? (
           <>
             <div className="grid stats">
-              <Stat label="Ready model files" value={String(stats.ready)} sub={formatBytes(stats.modelBytes)} />
+              <Stat
+                label="Ready model files"
+                value={String(artifacts.filter((a) => a.kind === "model" && a.status === "ready").length)}
+                sub={formatBytes(stats.modelBytes)}
+              />
               <Stat
                 label="Downloading"
                 value={String(stats.downloading)}
