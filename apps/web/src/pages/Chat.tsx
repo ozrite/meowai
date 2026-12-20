@@ -165,10 +165,10 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
       setModels(res.models);
       const loadedId = ctx.overview?.loaded?.groupId;
       setModelId((prev) => {
-        // The live model always wins: loading another model in Model Hub or
-        // from another client should be reflected here immediately.
-        if (loadedId && res.models.some((m) => m.groupId === loadedId && m.ready)) return loadedId;
+        // A manual selection always wins over polling: only repair a missing
+        // or invalid selection, never override what the user picked.
         if (prev && res.models.some((m) => m.groupId === prev && m.ready)) return prev;
+        if (loadedId && res.models.some((m) => m.groupId === loadedId && m.ready)) return loadedId;
         const first = res.models.find((m) => m.ready);
         return first?.groupId ?? prev;
       });
@@ -200,6 +200,24 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   useEffect(() => {
     if (modelId) localStorage.setItem(MODEL_KEY, modelId);
   }, [modelId]);
+
+  // Follow models that become live elsewhere (Model Hub, another client, the
+  // API). Only a *change* of the loaded model moves the switcher: simply
+  // keeping an older model resident must never undo the user's own pick.
+  const loadedId = ctx.overview?.loaded?.groupId ?? null;
+  const seenLoadedRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    const seen = seenLoadedRef.current;
+    seenLoadedRef.current = loadedId;
+    if (seen === undefined) {
+      // First observation: adopt the already-live model only when there is no
+      // remembered choice yet.
+      if (loadedId && !modelId) setModelId(loadedId);
+      return;
+    }
+    if (loadedId && loadedId !== seen) setModelId(loadedId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadedId]);
 
   useEffect(() => {
     try {
@@ -553,7 +571,16 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
         const durationMs = Math.max(0, Date.now() - genStart);
         const estOut = completionTokens ?? estTokens(content.length + reasoning.length);
         if (completionTokens === undefined && estOut > 0) completionTokens = estOut;
-        const tokPerSec = durationMs > 0 && estOut > 0 ? estOut / (durationMs / 1000) : undefined;
+        // Generation speed is measured over the decode window only: prompt
+        // evaluation (time to first token) is reported separately, and model
+        // load time is not part of `durationMs`.
+        const decodeMs = Math.max(0, durationMs - (firstTokenMs ?? 0));
+        const tokPerSec =
+          decodeMs >= 50 && estOut > 0
+            ? estOut / (decodeMs / 1000)
+            : durationMs > 0 && estOut > 0
+              ? estOut / (durationMs / 1000)
+              : undefined;
         const errorNote = hitRoundLimit
           ? `The model kept calling tools after ${MAX_TOOL_ROUNDS} rounds without writing an answer. Try a more specific request, turn Agent tools off, or raise output tokens.`
           : undefined;
