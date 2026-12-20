@@ -53,7 +53,7 @@
   <section class="hero">
     <div class="wrap hero-grid">
       <div class="hero-copy">
-        <div class="eyebrow"><span class="dot"></span> MIT licensed · v0.1.0 · macOS Apple Silicon</div>
+        <div class="eyebrow"><span class="dot"></span> MIT licensed · v0.2.0 · macOS Apple Silicon</div>
         <h1>Run <span class="grad">35B frontier MoE models</span> on a 16 GB laptop.</h1>
         <p class="lede">MeowAI is an open-source local inference studio: a fast Rust daemon, a <strong>Stream Engine</strong> that streams sparse-MoE experts straight from SSD, a one-click Hugging Face GGUF hub with resumable downloads, agent tools, and an OpenAI-compatible API — all inside <strong>one accountable folder</strong>.</p>
         <div class="cta-row">
@@ -107,6 +107,12 @@
           <p class="tag">Verified: Qwen4-35B-A3B Uncensored · 22.41 GB · 16 GB M3 → 6.2 tok/s decode</p>
         </article>
         <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.35-4.35M11 8v6M8 11h6"/></svg></div>
+          <h3>Search that knows your machine</h3>
+          <p>While you search Hugging Face, MeowAI checks every result against <em>this</em> computer’s RAM, GPU and disk — on any machine, not just ours. Best-fit repos are brightened with a <strong>★ Recommended</strong> badge and their best quant, with the reason shown. “Best fit for this Mac first” is on by default.</p>
+          <p class="tag">Runs great · Fits with offload · Stream Engine · Too big — sorted, highlighted and pre-selected for you</p>
+        </article>
+        <article class="card">
           <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></div>
           <h3>Fit Engine — honest fit before download</h3>
           <p>Every quant gets a fit estimate from RAM, GPU/unified memory, free disk, GGUF metadata and MoE structure: <em>Runs great</em>, <em>Fits with offload</em>, <em>Disk-stream only</em> or <em>Too big</em> — with a recommended context size and disk requirement.</p>
@@ -116,7 +122,13 @@
           <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/></svg></div>
           <h3>Model Hub with resumable downloads</h3>
           <p>Search Hugging Face for GGUF repos, pick a quant, and let 24 parallel ranged connections pull it with automatic retries, a resume journal, SHA-256 verification and auto-resume after a crash or reconnect. Sharded GGUFs are grouped automatically.</p>
-          <p class="tag">Uncensored and frontier presets included · real repo licenses shown</p>
+          <p class="tag">Machine-aware recommendations · Uncensored and frontier presets · real repo licenses shown</p>
+        </article>
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></div>
+          <h3>Chat built for real work</h3>
+          <p>Prompt presets, edit &amp; resend, duplicate chats, Markdown export, rename and search, a thinking toggle, agent tools with inline step cards, live tokens/s and first-token timing. Stop any reply instantly; chats stay in your browser profile.</p>
+          <p class="tag">Live working animation · Stream live badge · Keyboard-friendly composer</p>
         </article>
         <article class="card">
           <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18v3h3l6.3-6.3a4 4 0 0 0 5.4-5.4l-2.8 2.8-2.2-2.2 2.8-2.8z"/></svg></div>
@@ -182,11 +194,15 @@
       <div class="shots">
         <figure class="shot wide">
           <img src="assets/chat.jpg" width="1000" height="700" loading="lazy" alt="Chat page with a conversation, the prominent model selector in the composer, Thinking and Agent tools pills, and a Stream live badge.">
-          <figcaption><b>Chat</b> Model switcher, live working animation, tool steps, reasoning, copy &amp; regenerate, rename and search chats.</figcaption>
+          <figcaption><b>Chat</b> Model switcher, live working animation, tool steps, reasoning, copy &amp; regenerate, prompt presets, edit &amp; resend, duplicate/export chats.</figcaption>
+        </figure>
+        <figure class="shot wide">
+          <img src="assets/recommended-search.jpg" width="1000" height="700" loading="lazy" alt="Model Hub search for Qwen4 uncensored showing recommended repos brightened with a Recommended badge, Runs great fit pill, best quant and size for this Mac.">
+          <figcaption><b>Machine-aware search</b> Every Hugging Face result is checked against the machine underneath — repos with a fitting quant are brightened as ★ Recommended with the best quant, size and reason; others are dimmed.</figcaption>
         </figure>
         <figure class="shot">
           <img src="assets/model-hub.jpg" width="1000" height="700" loading="lazy" alt="Model Hub showing the local library with fit pills, file management and curated model presets.">
-          <figcaption><b>Model Hub</b> Your library, curated uncensored presets, Hugging Face GGUF search, per-quant fit estimates and download controls.</figcaption>
+          <figcaption><b>Model Hub</b> Your library, curated presets, and a Hugging Face GGUF search that checks every repo against this machine — recommended models are brightened with their best quant.</figcaption>
         </figure>
         <figure class="shot">
           <img src="assets/storage-health.jpg" width="1000" height="700" loading="lazy" alt="Storage and Health page with ledger stats and health checks.">
@@ -216,7 +232,7 @@
           <p class="muted">macOS 14 or newer, arm64 (M1–M4+). ~250 MB free for the app; model sizes vary.</p>
           <a class="btn primary" href="https://github.com/ozrite/meowai/releases/latest/download/MeowAI_aarch64.dmg">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
-            <span>MeowAI_aarch64.dmg <small>v0.1.0 · 38.9 MB</small></span>
+            <span>MeowAI_aarch64.dmg <small>v0.2.0 · 39 MB</small></span>
           </a>
           <p class="fine">Checksums: <a href="https://github.com/ozrite/meowai/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> · <a href="https://github.com/ozrite/meowai/releases">all releases</a></p>
           <div class="note">

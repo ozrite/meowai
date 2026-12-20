@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use futures_util::StreamExt;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,7 +30,7 @@ use crate::{
         now_secs, Artifact, Db, STATUS_DOWNLOADING, STATUS_FAILED, STATUS_INTERRUPTED,
         STATUS_PENDING, STATUS_READY, STATUS_VERIFYING,
     },
-    fit::{self, FitEstimate, FitInput},
+    fit::{self, FitEstimate, FitInput, FitTier},
     gguf::{self, parse_shard},
     hardware::HardwareSnapshot,
     inventory::stable_id,
@@ -78,6 +78,8 @@ pub struct HubModelDetail {
     pub uncensored: bool,
     pub license: Option<String>,
     pub total_repo_bytes: u64,
+    /// Variant key the Fit Engine recommends for this machine (best quality that fits).
+    pub recommended_variant_key: Option<String>,
     pub variants: Vec<HubVariant>,
 }
 
@@ -94,6 +96,220 @@ pub struct HubSearchItem {
     pub tags: Vec<String>,
     pub uncensored: bool,
     pub approx_repo_bytes: u64,
+    /// Machine-aware recommendation computed from the repo's real GGUF variants.
+    #[serde(default)]
+    pub fit: Option<FitEstimate>,
+    #[serde(default)]
+    pub best_variant_key: Option<String>,
+    #[serde(default)]
+    pub best_variant_label: Option<String>,
+    #[serde(default)]
+    pub best_variant_bytes: Option<u64>,
+    #[serde(default)]
+    pub variant_count: usize,
+    #[serde(default)]
+    pub params_b: Option<f64>,
+    #[serde(default)]
+    pub is_moe: bool,
+    /// True when the best variant fits fully (or with careful offload) on THIS machine.
+    #[serde(default)]
+    pub recommended: bool,
+    /// 0–100 suitability score for the machine underneath (higher is better).
+    #[serde(default)]
+    pub suitability: u8,
+    /// Human-readable explanation of the pick, e.g. "Fits fully on this machine — best pick: …".
+    #[serde(default)]
+    pub recommendation: Option<String>,
+}
+
+/// Result of picking the most suitable quant for the current machine.
+#[derive(Clone, Debug)]
+pub struct SearchPick {
+    pub index: usize,
+    pub score: u8,
+    pub recommended: bool,
+    pub reason: String,
+}
+
+/// Best-fit quant policy for a search result on the current machine:
+/// - if any variant runs *great*, pick the highest-quality one (then smallest);
+/// - else if any fits with offload, pick the highest-quality one;
+/// - else if disk-streaming is possible, pick the smallest (least streaming);
+/// - else pick the smallest "too big" variant and do not recommend it.
+pub fn choose_recommended_variant(variants: &[HubVariant], downloads: u64) -> Option<SearchPick> {
+    let candidates: Vec<(usize, &HubVariant)> = variants
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.total_bytes > 0)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let tier_of = |tier: FitTier| -> Vec<(usize, &HubVariant)> {
+        candidates
+            .iter()
+            .filter(|(_, v)| v.fit.tier == tier)
+            .map(|(i, v)| (*i, *v))
+            .collect()
+    };
+    let pick_best_quality = |list: &[(usize, &HubVariant)]| -> usize {
+        let mut best = list[0];
+        for &(i, v) in list.iter().skip(1) {
+            let qa = quant_quality_rank(best.1.quant.as_deref(), &best.1.label);
+            let qb = quant_quality_rank(v.quant.as_deref(), &v.label);
+            if qb > qa || (qb == qa && v.total_bytes < best.1.total_bytes) {
+                best = (i, v);
+            }
+        }
+        best.0
+    };
+    let great = tier_of(FitTier::Great);
+    let good = tier_of(FitTier::Good);
+    let offload = tier_of(FitTier::Offload);
+    let (idx, tier_rank) = if !great.is_empty() {
+        (pick_best_quality(&great), 0u8)
+    } else if !good.is_empty() {
+        (pick_best_quality(&good), 1u8)
+    } else if !offload.is_empty() {
+        let smallest = offload.iter().min_by_key(|(_, v)| v.total_bytes)?;
+        (smallest.0, 2u8)
+    } else {
+        let smallest = candidates.iter().min_by_key(|(_, v)| v.total_bytes)?;
+        (smallest.0, 3u8)
+    };
+    let v = &variants[idx];
+    let q = quant_quality_rank(v.quant.as_deref(), &v.label);
+    let pop = ((downloads.max(1) as f64).log10() * 1.6).min(8.0);
+    // Sparse-MoE models that exceed memory are still first-class on MeowAI: the
+    // Stream Engine keeps a hot-expert cache on GPU and streams cold experts from SSD.
+    let stream_recommended = tier_rank == 2 && v.fit.is_moe;
+    let base = match tier_rank {
+        0 => 92.0,
+        1 => 78.0,
+        2 if stream_recommended => 66.0,
+        2 => 48.0,
+        _ => 12.0,
+    };
+    let qbonus = if tier_rank <= 1 {
+        ((q - 1).max(0) as f64 * 0.11).min(7.0)
+    } else {
+        0.0
+    };
+    let score = ((base + qbonus + pop).min(100.0)).round().clamp(0.0, 100.0) as u8;
+    let recommended = tier_rank <= 1 || stream_recommended;
+    let reason = match tier_rank {
+        0 => format!("Fits fully on this machine — best pick: {}", v.label),
+        1 => format!("Fits with careful context sizing — best pick: {}", v.label),
+        2 if stream_recommended => format!(
+            "Larger than memory — runs via the MeowAI Stream Engine ({})",
+            v.label
+        ),
+        2 => format!("Larger than memory — will spill to RAM/SSD ({})", v.label),
+        _ => format!("Too large for this machine's memory budget ({})", v.label),
+    };
+    Some(SearchPick {
+        index: idx,
+        score,
+        recommended,
+        reason,
+    })
+}
+
+/// Quality ordering for quant labels (tenths: 900 = Q8_0 … 100 = IQ1). Used to pick
+/// the *best-quality* quant that still fits the machine, not merely the first one.
+pub fn quant_quality_rank(quant: Option<&str>, label: &str) -> i32 {
+    let text = format!("{} {}", quant.unwrap_or(""), label).to_uppercase();
+    let has = |needle: &str| text.contains(needle);
+    if has("Q8_0") || has("Q8_K") {
+        900
+    } else if has("Q6_K") {
+        800
+    } else if has("Q5_K_M") || has("Q5_K_XL") {
+        750
+    } else if has("Q5_K_S") || has("Q5_1") {
+        700
+    } else if has("Q5_0") {
+        680
+    } else if has("UD-Q4_K_XL") || has("Q4_K_XL") || has("Q4_K_M") || has("UD-Q4_K_M") {
+        650
+    } else if has("Q4_K_S") || has("Q4_1") {
+        600
+    } else if has("Q4_0") {
+        570
+    } else if has("IQ4_XS") || has("IQ4_NL") {
+        550
+    } else if has("Q3_K_L") {
+        500
+    } else if has("UD-Q3_K_XL") || has("Q3_K_XL") {
+        480
+    } else if has("Q3_K_M") || has("IQ3_M") {
+        450
+    } else if has("Q3_K_S") || has("IQ3_S") || has("IQ3_XS") || has("IQ3_XXS") {
+        380
+    } else if has("Q2_K") {
+        300
+    } else if has("IQ2_M") {
+        240
+    } else if has("IQ2_S") || has("IQ2_XS") || has("IQ2_XXS") {
+        200
+    } else if has("IQ1") {
+        100
+    } else {
+        400
+    }
+}
+
+/// Parse a parameter count like "35B", "0.8B", "1.5B" or "2.8T" out of a repo id or tags.
+pub fn parse_params_b(repo_id: &str, tags: &[String]) -> Option<f64> {
+    fn scan(text: &str) -> Option<f64> {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let c = bytes[i] as char;
+            let prev_alnum = i > 0 && (bytes[i - 1] as char).is_ascii_alphanumeric();
+            if c.is_ascii_digit() && !prev_alnum {
+                let start = i;
+                while i < bytes.len() && ((bytes[i] as char).is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    let unit = (bytes[i] as char).to_ascii_uppercase();
+                    let next_ok = i + 1 >= bytes.len() || !(bytes[i + 1] as char).is_ascii_alphanumeric();
+                    if (unit == 'B' || unit == 'T') && next_ok {
+                        if let Ok(n) = text[start..i].parse::<f64>() {
+                            if n > 0.0 && n <= 2000.0 {
+                                return Some(if unit == 'T' { n * 1000.0 } else { n });
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+        None
+    }
+    let base = repo_id.rsplit('/').next().unwrap_or(repo_id);
+    scan(base).or_else(|| tags.iter().find_map(|t| scan(t)))
+}
+
+fn apply_recommendation(item: &mut HubSearchItem, detail: &HubModelDetail) {
+    item.variant_count = detail.variants.len();
+    item.params_b = parse_params_b(&item.id, &item.tags);
+    item.is_moe = detail.variants.iter().any(|v| v.fit.is_moe);
+    if let Some(pick) = choose_recommended_variant(&detail.variants, item.downloads) {
+        let v = &detail.variants[pick.index];
+        if v.fit.is_moe {
+            item.is_moe = true;
+        }
+        item.fit = Some(v.fit.clone());
+        item.best_variant_key = Some(v.key.clone());
+        item.best_variant_label = Some(v.label.clone());
+        item.best_variant_bytes = Some(v.total_bytes);
+        item.suitability = pick.score;
+        item.recommended = pick.recommended;
+        item.recommendation = Some(pick.reason);
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -161,7 +377,12 @@ pub struct Hub {
     hf_token: Option<String>,
     reserve_ram_mib: u64,
     active: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Repo metadata cache (raw Hugging Face JSON, 10-minute TTL) so search
+    /// enrichment and opening a repo don't refetch the same repo repeatedly.
+    meta_cache: Arc<RwLock<HashMap<String, (Instant, Arc<Value>)>>>,
 }
+
+const META_CACHE_TTL: Duration = Duration::from_secs(600);
 
 impl Hub {
     pub fn new(config: Config, db: Arc<Db>) -> Result<Self> {
@@ -179,6 +400,7 @@ impl Hub {
             db,
             http,
             active: Arc::new(Mutex::new(HashMap::new())),
+            meta_cache: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -210,8 +432,8 @@ impl Hub {
         limit: usize,
         uncensored_only: bool,
         hardware: &HardwareSnapshot,
+        sort_by_fit: bool,
     ) -> Result<Vec<HubSearchItem>> {
-        let _ = hardware;
         let limit = limit.clamp(1, 50);
         let mut req = self
             .http
@@ -266,17 +488,81 @@ impl Hub {
                     .or_else(|| row.get("used_storage"))
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
+                fit: None,
+                best_variant_key: None,
+                best_variant_label: None,
+                best_variant_bytes: None,
+                variant_count: 0,
+                params_b: None,
+                is_moe: false,
+                recommended: false,
+                suitability: 0,
+                recommendation: None,
+            });
+        }
+
+        // Machine-aware enrichment: pull each repo's file list (cached, bounded
+        // concurrency) and estimate how the best quant fits *this* machine.
+        // Recommendations describe what the machine can run (total RAM / VRAM,
+        // like a compatibility badge), not the transient free memory right now.
+        let mut cap_hw = hardware.clone();
+        cap_hw.available_ram_bytes = cap_hw.total_ram_bytes;
+        for g in &mut cap_hw.gpus {
+            if let Some(total) = g.vram_total_bytes {
+                g.vram_free_bytes = Some(total);
+            }
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let tasks: Vec<_> = out
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let this = self;
+                let sem = sem.clone();
+                let repo_id = item.id.clone();
+                let hw = cap_hw.clone();
+                async move {
+                    let _permit = sem.acquire().await.ok()?;
+                    let body = this.fetch_repo_value(&repo_id).await.ok()?;
+                    let detail = build_model_detail(&repo_id, &body, &hw, this.reserve_ram_mib);
+                    Some((idx, detail))
+                }
+            })
+            .collect();
+        let enriched = futures_util::future::join_all(tasks).await;
+        for (idx, detail) in enriched.into_iter().flatten() {
+            if let Some(item) = out.get_mut(idx) {
+                apply_recommendation(item, &detail);
+            }
+        }
+
+        if sort_by_fit {
+            let rank_of = |item: &HubSearchItem| {
+                item.fit
+                    .as_ref()
+                    .map(|f| f.tier.rank())
+                    .unwrap_or(u8::MAX)
+            };
+            out.sort_by(|a, b| {
+                b.recommended
+                    .cmp(&a.recommended)
+                    .then_with(|| rank_of(a).cmp(&rank_of(b)))
+                    .then_with(|| b.suitability.cmp(&a.suitability))
+                    .then_with(|| b.downloads.cmp(&a.downloads))
+                    .then_with(|| a.id.cmp(&b.id))
             });
         }
         Ok(out)
     }
 
-    pub async fn model_detail(
-        &self,
-        repo_id: &str,
-        hardware: &HardwareSnapshot,
-    ) -> Result<HubModelDetail> {
+    /// Fetch a repo's full metadata JSON (`?blobs=true`), cached in memory for 10 minutes.
+    async fn fetch_repo_value(&self, repo_id: &str) -> Result<Arc<Value>> {
         validate_repo_id(repo_id)?;
+        if let Some((at, body)) = self.meta_cache.read().get(repo_id).cloned() {
+            if at.elapsed() < META_CACHE_TTL {
+                return Ok(body);
+            }
+        }
         let url = format!(
             "{}/api/models/{}?blobs=true",
             self.endpoint,
@@ -300,8 +586,27 @@ impl Hub {
             ));
         }
         let body: Value = resp.json().await.context("decoding model metadata")?;
-        let detail = build_model_detail(repo_id, &body, hardware, self.reserve_ram_mib);
-        Ok(detail)
+        let body = Arc::new(body);
+        let mut cache = self.meta_cache.write();
+        if cache.len() > 512 {
+            cache.clear();
+        }
+        cache.insert(repo_id.to_string(), (Instant::now(), body.clone()));
+        Ok(body)
+    }
+
+    pub async fn model_detail(
+        &self,
+        repo_id: &str,
+        hardware: &HardwareSnapshot,
+    ) -> Result<HubModelDetail> {
+        let body = self.fetch_repo_value(repo_id).await?;
+        Ok(build_model_detail(
+            repo_id,
+            &body,
+            hardware,
+            self.reserve_ram_mib,
+        ))
     }
 
     /// Create (or reuse) artifact records for one variant and start/resume downloads.
@@ -1437,9 +1742,13 @@ pub fn build_model_detail(
         .map(str::to_string)
         .or_else(|| repo_id.split('/').next().map(str::to_string));
 
+    let downloads = body.get("downloads").and_then(Value::as_u64).unwrap_or(0);
+    let recommended_variant_key =
+        choose_recommended_variant(&variants, downloads).map(|p| variants[p.index].key.clone());
+
     HubModelDetail {
         author,
-        downloads: body.get("downloads").and_then(Value::as_u64).unwrap_or(0),
+        downloads,
         likes: body.get("likes").and_then(Value::as_u64).unwrap_or(0),
         pipeline_tag: body
             .get("pipeline_tag")
@@ -1453,6 +1762,7 @@ pub fn build_model_detail(
         uncensored: looks_uncensored(repo_id, &tags),
         license,
         total_repo_bytes,
+        recommended_variant_key,
         variants,
         tags,
         repo_id: repo_id.to_string(),

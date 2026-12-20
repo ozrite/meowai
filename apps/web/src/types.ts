@@ -169,6 +169,32 @@ export interface HubSearchItem {
   tags: string[];
   uncensored: boolean;
   approxRepoBytes: number;
+  /** Machine-aware fit of the best variant on the machine running the daemon. */
+  fit?: FitEstimate | null;
+  bestVariantKey?: string | null;
+  bestVariantLabel?: string | null;
+  bestVariantBytes?: number | null;
+  variantCount?: number;
+  paramsB?: number | null;
+  isMoe?: boolean;
+  recommended?: boolean;
+  suitability?: number;
+  recommendation?: string | null;
+}
+
+export interface HubSearchMachine {
+  cpu: string;
+  totalRamBytes: number;
+  availableRamBytes: number;
+  unifiedMemory: boolean;
+  gpu: string | null;
+}
+
+export interface HubSearchResponse {
+  items: HubSearchItem[];
+  query: string;
+  recommendedCount: number;
+  machine: HubSearchMachine;
 }
 
 export interface HubFile {
@@ -202,6 +228,7 @@ export interface HubModelDetail {
   license: string | null;
   totalRepoBytes: number;
   variants: HubVariant[];
+  recommendedVariantKey?: string | null;
 }
 
 export interface PublicKey {

@@ -394,6 +394,13 @@ impl Engine {
             let port = pick_port().context("allocating llama-server port")?;
             let specs = stream::plan_launch(&plan_input, port);
             let mut spec = specs[idx].clone();
+            // KV-shift prompt cache reuse: follow-up turns, regenerations and long
+            // chats skip re-evaluating the unchanged prefix (prompt caching is on
+            // by default in llama-server). 256 tokens is a good speed/quality point.
+            if !spec.args.iter().any(|a| a == "--cache-reuse") {
+                spec.args
+                    .extend(["--cache-reuse".to_string(), "256".to_string()]);
+            }
             // Memory-tight machines: the standard profile uses f16 KV by default.
             // If weights + KV + overhead would not fit in currently available
             // memory, quantize KV (q8_0, or q4_0 when very tight) and turn flash

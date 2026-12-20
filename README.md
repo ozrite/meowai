@@ -18,7 +18,7 @@ MeowAI is an MIT-licensed, open-source local AI workbench: a native Rust daemon 
 [**Download for macOS**](https://github.com/ozrite/meowai/releases/latest) ·
 [**Landing page**](https://ozrite.github.io/meowai/) ·
 [**Docs**](docs/) ·
-[**Donate ♥**](#donate)
+[**Donate ♥**](https://ozrite.github.io/meowai/#donate)
 
 <img src="site/assets/chat.jpg" alt="MeowAI chat with Qwen4-35B-A3B Uncensored running live on the Stream Engine on a 16 GB Apple M3" width="860" />
 
@@ -38,7 +38,7 @@ MeowAI is a complete local inference studio — think *LM Studio / Unsloth Studi
 
 Created and maintained by **[Asad Rashid (@ozrite)](https://github.com/ozrite)** · MIT licensed · no telemetry · no paywall.
 
-> **Status: v0.1.0.** Local inference, Stream Engine, Fit Engine, model hub, parallel resumable downloads, API gateway, agent tools, MCP, web UI and packaged desktop app are implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`docs/roadmap.md`](docs/roadmap.md) for what's next.
+> **Status: v0.2.0.** Machine-aware Hub search, prompt presets, edit-and-resend, chat duplicate/export, KV cache reuse, Stream Engine, Fit Engine, parallel resumable downloads, API gateway, agent tools, MCP, web UI and the packaged desktop app are implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
 
 ---
 
@@ -59,6 +59,12 @@ Quality warning worth saying out loud: IQ2_XXS is a very aggressive 2-bit quant.
 
 ## Features
 
+### ⚡ Fast by default
+- Native Rust daemon with SSE passed straight through — no proxy buffering, no extra hops.
+- `--cache-reuse 256` is passed on every load, so follow-up turns reuse the shared prompt prefix instead of re-evaluating it.
+- 24-connection ranged downloads with resume journals saturate your link.
+- Per-message decode-only tokens/s and first-token latency are shown under every reply, so you always see the real speed.
+
 ### 🌊 Stream Engine — big sparse-MoE models in small memory
 When a sparse-MoE model is too large to keep resident but fits on disk, MeowAI stops trying to cram it in and switches to a streaming profile:
 
@@ -76,7 +82,8 @@ When a sparse-MoE model is too large to keep resident but fits on disk, MeowAI s
 
 ### 📦 Model Hub — Hugging Face GGUF, done right
 - Curated presets: **Qwen4-35B-A3B Uncensored**, **Qwen3.5-4B UNCENSORED heretic**, Qwen3.5 0.8B test model, DeepSeek V4.1 Flash 1214, Kimi K3.
-- Live Hugging Face GGUF search (sorted by downloads, uncensored-first filter) and repo inspection with fit estimate per quant.
+- **Machine-aware search.** Every Hugging Face GGUF result is checked against the machine underneath (CPU, RAM, GPU/VRAM, free disk): repos with a quant that fits are brightened with a **★ Recommended** badge, best quant, size, parameter/MoE tags and a one-line reason; non-fitting repos are dimmed. **Best fit for this Mac first** is the default sort (with a **Recommended only** filter), and a banner tells you how many results have a recommended quant for this hardware — whichever machine the daemon runs on.
+- Repo inspection with per-quant fit estimates, and the recommended variant pre-selected and marked **★ Recommended** (smallest fitting quant, or the Stream Engine profile for oversized sparse-MoE models).
 - **Split shards grouped automatically**; projector, mmproj, MTP, dflash, Engram table, LoRA/adapter and auxiliary companions filtered out of the variant picker.
 - **Parallel resumable downloads**: 24 ranged connections, 32 MiB chunks, on-disk JSON journal, HTTP Range resume across restarts, autosave progress, SHA-256 verification where the Hub publishes it, atomic move into `models/`.
 - Pause, cancel, resume, auto-retry with backoff; the ledger knows every part.
@@ -103,7 +110,8 @@ Scopes: `chat`, `models:read`, `models:download`, `extensions`, `admin`. Keys (`
 ### 🎨 Studio UI
 React 19 + Vite + strict TypeScript, no UI framework bloat:
 - Chat with streaming markdown, collapsible *Thinking* (reasoning), tool-step cards, model loading/running animation, live token/s, per-message stats, copy, regenerate, Stop.
-- Chat history rail: rename (pencil or double-click), delete with confirmation, search.
+- Chat history rail: rename (pencil or double-click), duplicate, delete with confirmation, search; export any chat as Markdown.
+- Prompt presets (Default, Concise, Senior engineer, Explain simply, Editor, Analyst) and edit-and-resend on any user message.
 - Prominent **model selector** in the composer; **Thinking**, **Agent tools**, and **Chat settings** (temperature, max output tokens, system prompt) pills.
 - Model Hub, API Keys, Extensions, Storage & Health (doctor + one-click repair + ledger), Settings.
 - **Six hand-tuned themes** (Unsloth-inspired default, Amethyst, Ocean, Jade, Ember, Sakura) × light/dark, `⌘/Ctrl + J` toggles mode.
@@ -245,7 +253,7 @@ flowchart LR
 - **Why Rust + llama.cpp** — Rust gives fast, small, safe binaries and a single static-ish download; llama.cpp is the universal open-source GGUF runtime (Metal / CUDA / Vulkan / ROCm / CPU). MeowAI adds orchestration, fit intelligence, streaming strategy, the hub, the ledger, the API layer, the agent loop and the UI.
 - **Desktop shell** — `apps/desktop` is a small Tauri v2 wrapper around the same UI + `meowd`; the public release intentionally keeps the standard OS webview so the bundle stays small.
 
-More: [`docs/architecture.md`](docs/architecture.md) · [`docs/stream-engine.md`](docs/stream-engine.md) · [`docs/api.md`](docs/api.md) · [`docs/agent-tools.md`](docs/agent-tools.md) · [`docs/extending.md`](docs/extending.md) · [`docs/roadmap.md`](docs/roadmap.md)
+More: [`CHANGELOG.md`](CHANGELOG.md) · [`docs/architecture.md`](docs/architecture.md) · [`docs/stream-engine.md`](docs/stream-engine.md) · [`docs/api.md`](docs/api.md) · [`docs/agent-tools.md`](docs/agent-tools.md) · [`docs/extending.md`](docs/extending.md) · [`docs/roadmap.md`](docs/roadmap.md)
 
 ---
 
@@ -300,6 +308,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution flow, release steps and 
 ---
 
 ## Donate ♥
+
+**→ [Donate on the MeowAI site](https://ozrite.github.io/meowai/#donate)** — one-click copy buttons for every wallet, plus any sponsor pages as they go live.
 
 MeowAI is free, MIT-licensed and ad-free. Donations fund Apple Developer notarization, test hardware, model-download bandwidth and development time.
 

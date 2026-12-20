@@ -1,6 +1,6 @@
 import type {
   Artifact, Bootstrap, ChatMessage, DoctorReport, Extension, HubModelDetail, HubPreset,
-  HubSearchItem, Inventory, ModelGroupView, Overview, PublicKey, Settings, ToolCallResponse, ToolInfo,
+  HubSearchResponse, Inventory, ModelGroupView, Overview, PublicKey, Settings, ToolCallResponse, ToolInfo,
 } from './types';
 
 const KEY_STORAGE = 'meowai.apiKey';
@@ -85,9 +85,9 @@ export const api = {
   repair: () => request<{ reconciled: unknown; removedOrphanPartials: number; resume: unknown[] }>('/api/repair', { method: 'POST' }),
 
   presets: () => request<HubPreset[]>('/api/hub/presets'),
-  hubSearch: (q: string, limit = 24, uncensoredOnly = false) =>
-    request<{ items: HubSearchItem[]; query: string }>(
-      `/api/hub/search?q=${encodeURIComponent(q)}&limit=${limit}${uncensoredOnly ? '&uncensoredOnly=true' : ''}`,
+  hubSearch: (q: string, limit = 24, uncensoredOnly = false, recommended = true) =>
+    request<HubSearchResponse>(
+      `/api/hub/search?q=${encodeURIComponent(q)}&limit=${limit}${uncensoredOnly ? '&uncensoredOnly=true' : ''}&recommended=${recommended ? 'true' : 'false'}`,
     ),
   hubModel: (repoId: string, refresh = false) =>
     request<HubModelDetail>(`/api/hub/model?repoId=${encodeURIComponent(repoId)}${refresh ? '&refresh=1' : ''}`),

@@ -790,6 +790,7 @@ struct SearchQuery {
     q: Option<String>,
     limit: Option<usize>,
     uncensored_only: Option<bool>,
+    recommended: Option<bool>,
 }
 
 async fn hub_search(
@@ -804,10 +805,22 @@ async fn hub_search(
     let hw = state.live_hardware();
     let items = state
         .hub
-        .search(&query, lim, unc, &hw)
+        .search(&query, lim, unc, &hw, q.recommended.unwrap_or(true))
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(json!({ "items": items, "query": query })))
+    let recommended_count = items.iter().filter(|i| i.recommended).count();
+    Ok(Json(json!({
+        "items": items,
+        "query": query,
+        "recommendedCount": recommended_count,
+        "machine": {
+            "cpu": hw.cpu_name,
+            "totalRamBytes": hw.total_ram_bytes,
+            "availableRamBytes": hw.available_ram_bytes,
+            "unifiedMemory": hw.unified_memory,
+            "gpu": hw.gpus.first().map(|g| g.name.clone()),
+        },
+    })))
 }
 
 #[derive(Deserialize)]

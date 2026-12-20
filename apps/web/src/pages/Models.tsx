@@ -8,6 +8,7 @@ import type {
   ModelGroupView,
 } from "../types";
 import { formatBytes, modelLabel, timeAgo, cx } from "../lib";
+import { Icon } from "../components/Icons";
 import { ConfirmDialog, Empty, FitPill, Modal, ProgressBar, SectionTitle, Skeleton, StatusPill } from "../components/Ui";
 import type { AppCtx } from "../App";
 
@@ -45,13 +46,20 @@ function quantRank(quant?: string | null): number {
  * the library wins, otherwise the best-fitting tier with a balanced quant
  * (Q4_K_M preferred), then smaller files.
  */
-function pickVariant(variants: HubVariant[], models: ModelGroupView[]): string | null {
+function pickVariant(variants: HubVariant[], models: ModelGroupView[], recommendedKey?: string | null): string | null {
   if (!variants.length) return null;
   const existing = variants.find((v) => models.some((m) => m.groupId === v.groupId));
   if (existing) return existing.key;
+  if (recommendedKey && variants.some((v) => v.key === recommendedKey)) return recommendedKey;
   const ranked = variants
     .map((v, i) => ({ v, i, rank: TIER_RANK[v.fit.tier] ?? 2, q: quantRank(v.quant) }))
-    .sort((a, b) => a.rank - b.rank || a.q - b.q || a.v.totalBytes - b.v.totalBytes || a.i - b.i);
+    .sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      // When the model doesn't fit fully, smaller is faster (less SSD streaming);
+      // when it fits, prefer a balanced quant.
+      if (a.rank >= 1) return a.v.totalBytes - b.v.totalBytes || a.i - b.i;
+      return a.q - b.q || a.v.totalBytes - b.v.totalBytes || a.i - b.i;
+    });
   return ranked[0]?.v.key ?? variants[0].key;
 }
 
@@ -81,6 +89,9 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
   const [uncensoredOnly, setUncensoredOnly] = useState(true);
   const [results, setResults] = useState<HubSearchItem[] | null>(null);
   const [searching, setSearching] = useState(false);
+  const [recommendedOnly, setRecommendedOnly] = useState(false);
+  const [bestFitFirst, setBestFitFirst] = useState(true);
+  const [searchInfo, setSearchInfo] = useState<{ recommendedCount: number; total: number } | null>(null);
   const [detail, setDetail] = useState<HubModelDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState<string | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -91,6 +102,15 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
   const samplesRef = useRef<Record<string, { bytes: number; at: number }>>({});
   const speedsRef = useRef<Record<string, number>>({});
   const modelsRef = useRef<ModelGroupView[]>([]);
+  const visibleResults = useMemo(
+    () => (results ?? []).filter((r) => !recommendedOnly || r.recommended),
+    [results, recommendedOnly],
+  );
+  const hw = ctx.overview?.hardware;
+  const deviceWord = hw?.os === "macos" ? "Mac" : "PC";
+  const machineTitle = hw
+    ? `${hw.cpuName} · ${formatBytes(hw.totalRamBytes)} ${hw.unifiedMemory ? "unified memory" : "RAM"}`
+    : "this machine";
 
   const refresh = useCallback(async () => {
     try {
@@ -150,8 +170,9 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
     }
     setSearching(true);
     try {
-      const res = await api.hubSearch(term, 24, uncensoredOnly);
+      const res = await api.hubSearch(term, 24, uncensoredOnly, bestFitFirst);
       setResults(res.items);
+      setSearchInfo({ recommendedCount: res.recommendedCount, total: res.items.length });
     } catch (e) {
       ctx.toast(errText(e), "bad");
     } finally {
@@ -164,7 +185,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
     try {
       const d = await api.hubModel(repoId, force);
       setDetail(d);
-      setSelectedKey(pickVariant(d.variants, modelsRef.current));
+      setSelectedKey(pickVariant(d.variants, modelsRef.current, d.recommendedVariantKey));
     } catch (e) {
       ctx.toast(errText(e), "bad");
     } finally {
@@ -472,7 +493,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
           <button className="btn primary" type="submit" disabled={searching}>
             {searching ? "Searching…" : "Search Hub"}
           </button>
-          <label className="check-row" style={{ cursor: "pointer", whiteSpace: "nowrap" }}>
+          <label className="check-row" style={{ cursor: "pointer", whiteSpace: "nowrap" }} title="Show uncensored / abliterated repos first">
             <span className={cx("check-icon", uncensoredOnly ? "ok" : "")}>{uncensoredOnly ? "✓" : ""}</span>
             <span className="small">Uncensored first</span>
             <input
@@ -482,53 +503,125 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
               style={{ display: "none" }}
             />
           </label>
+          <label className="check-row" style={{ cursor: "pointer", whiteSpace: "nowrap" }} title="Rank repos by how well they fit this computer's memory and GPU">
+            <span className={cx("check-icon", bestFitFirst ? "ok" : "")}>{bestFitFirst ? "✓" : ""}</span>
+            <span className="small">Best fit for this {deviceWord} first</span>
+            <input
+              type="checkbox"
+              checked={bestFitFirst}
+              onChange={(e) => setBestFitFirst(e.target.checked)}
+              style={{ display: "none" }}
+            />
+          </label>
+          <label className="check-row" style={{ cursor: "pointer", whiteSpace: "nowrap" }} title="Only show repos with a quant that runs well on this machine">
+            <span className={cx("check-icon", recommendedOnly ? "ok" : "")}>{recommendedOnly ? "✓" : ""}</span>
+            <span className="small">Recommended only</span>
+            <input
+              type="checkbox"
+              checked={recommendedOnly}
+              onChange={(e) => setRecommendedOnly(e.target.checked)}
+              style={{ display: "none" }}
+            />
+          </label>
         </form>
 
         {results !== null ? (
-          results.length === 0 ? (
-            <Empty
-              title="Nothing matched"
-              hint={uncensoredOnly ? "Try turning off “Uncensored first”, or search a broader term like “Qwen3” or “GGUF”." : "Try a broader term, or open a repo by its full id like unsloth/Qwen3.5-4B-GGUF."}
-            />
-          ) : (
-            <div className="grid cards" style={{ marginTop: 14 }}>
-              {results.map((r) => (
-                <article key={r.id} className="repo-card">
-                  <div className="row between" style={{ alignItems: "flex-start", gap: 8 }}>
-                    <h4 className="ellipsis" title={r.id}>
-                      {r.id}
-                    </h4>
-                    <div className="row" style={{ gap: 5, flexShrink: 0 }}>
-                      {r.uncensored ? <span className="pill ok">uncensored</span> : null}
-                      {r.gated ? <span className="pill warn">gated</span> : null}
-                    </div>
-                  </div>
-                  <div className="meta">
-                    ↓ {r.downloads.toLocaleString()} downloads · ♥ {r.likes.toLocaleString()} · updated {timeAgo(r.lastModified ? Date.parse(r.lastModified) / 1000 : null)}
-                    {r.approxRepoBytes ? ` · ~${formatBytes(r.approxRepoBytes)}` : ""}
-                  </div>
-                  <div className="row" style={{ gap: 5, flexWrap: "wrap", margin: "8px 0 12px" }}>
-                    {r.pipelineTag ? <span className="pill">{r.pipelineTag}</span> : null}
-                    {(r.tags || []).slice(0, 4).map((t) => (
-                      <span className="pill" key={t}>
-                        {t}
-                      </span>
-                    ))}
-                  </div>
-                  <button
-                    className="btn primary sm"
-                    disabled={detailLoading === r.id}
-                    onClick={() => openRepo(r.id)}
-                  >
-                    {detailLoading === r.id ? "Reading files…" : "View quants"}
-                  </button>
-                </article>
-              ))}
+          <>
+            <div className="search-banner">
+              <span className="search-banner-ico" aria-hidden>
+                <Icon name="spark" size={15} />
+              </span>
+              <div className="grow">
+                <b>
+                  {searchInfo ? `${searchInfo.recommendedCount} of ${searchInfo.total}` : results.length} repos have a quant
+                  recommended for this {deviceWord}
+                </b>
+                <span className="small muted">
+                  {" "}
+                  — checked against <b>{machineTitle}</b>. Brightened cards fit fully; cards marked{" "}
+                  <span className="pill accent" style={{ padding: "1px 7px", fontSize: 10.5 }}>★ Recommended</span> fit in
+                  memory or run through the MeowAI Stream Engine. Dimmed cards would spill or stream slowly.
+                </span>
+              </div>
             </div>
-          )
+            {visibleResults.length === 0 ? (
+              <Empty
+                title={results.length === 0 ? "Nothing matched" : "No recommended matches in this list"}
+                hint={
+                  results.length === 0
+                    ? uncensoredOnly
+                      ? "Try turning off “Uncensored first”, or search a broader term like “Qwen3” or “GGUF”."
+                      : "Try a broader term, or open a repo by its full id like unsloth/Qwen3.5-4B-GGUF."
+                    : "Turn off “Recommended only” to see every repo with its fit badge, or try a smaller quant / different model family."
+                }
+              />
+            ) : (
+              <div className="grid cards" style={{ marginTop: 12 }}>
+                {visibleResults.map((r) => {
+                  const best = r.bestVariantBytes ? formatBytes(r.bestVariantBytes) : null;
+                  return (
+                    <article
+                      key={r.id}
+                      className={cx("repo-card", r.recommended ? "recommended" : "dim")}
+                    >
+                      <div className="row between" style={{ alignItems: "flex-start", gap: 8 }}>
+                        <h4 className="ellipsis" title={r.id}>
+                          {r.id}
+                        </h4>
+                        <div className="row" style={{ gap: 5, flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                          {r.recommended ? <span className="pill accent">★ Recommended</span> : null}
+                          {r.uncensored ? <span className="pill ok">uncensored</span> : null}
+                          {r.gated ? <span className="pill warn">gated</span> : null}
+                        </div>
+                      </div>
+                      {r.fit ? (
+                        <div className="repo-fit">
+                          <FitPill fit={r.fit} />
+                          {r.bestVariantLabel ? (
+                            <span className="small muted ellipsis" title={r.bestVariantLabel}>
+                              best quant: <b>{r.bestVariantLabel}</b>
+                              {best ? ` · ${best}` : ""}
+                            </span>
+                          ) : null}
+                          {r.paramsB ? <span className="pill">{r.paramsB}B</span> : null}
+                          {r.isMoe ? <span className="pill">MoE</span> : null}
+                        </div>
+                      ) : null}
+                      {r.recommendation ? <div className="repo-rec">{r.recommendation}</div> : null}
+                      <div className="meta">
+                        ↓ {r.downloads.toLocaleString()} downloads · ♥ {r.likes.toLocaleString()} · updated{" "}
+                        {timeAgo(r.lastModified ? Date.parse(r.lastModified) / 1000 : null)}
+                        {r.variantCount ? ` · ${r.variantCount} quant${r.variantCount === 1 ? "" : "s"}` : ""}
+                        {r.approxRepoBytes ? ` · ~${formatBytes(r.approxRepoBytes)}` : ""}
+                      </div>
+                      <div className="row" style={{ gap: 5, flexWrap: "wrap", margin: "8px 0 12px" }}>
+                        {r.pipelineTag ? <span className="pill">{r.pipelineTag}</span> : null}
+                        {(r.tags || [])
+                          .filter((t) => !t.includes(":"))
+                          .slice(0, 4)
+                          .map((t) => (
+                            <span className="pill" key={t}>
+                              {t}
+                            </span>
+                          ))}
+                      </div>
+                      <button
+                        className={cx("btn sm", r.recommended ? "primary" : "ghost")}
+                        disabled={detailLoading === r.id}
+                        onClick={() => openRepo(r.id)}
+                      >
+                        {detailLoading === r.id ? "Reading files…" : r.recommended ? "View recommended quant" : "View quants"}
+                      </button>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </>
         ) : (
           <p className="small muted" style={{ marginTop: 10 }}>
-            Tip: results are sorted by downloads. Every repo opens as a list of quants with your machine’s fit estimate before
+            Tip: MeowAI checks every result against <b>this computer’s</b> memory, GPU and disk while you search, then brightens
+            the repos that fit and puts the best match first. Every repo opens as a list of quants with its fit estimate before
             anything is downloaded.
           </p>
         )}
@@ -595,6 +688,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                     <div className="variant-head">
                       <div className="row" style={{ gap: 7, flexWrap: "wrap" }}>
                         <strong>{v.label}</strong>
+                        {detail.recommendedVariantKey === v.key ? <span className="pill accent">★ Recommended</span> : null}
                         {v.quant ? <span className="pill">{v.quant}</span> : null}
                         <span className="pill">{formatBytes(v.totalBytes)}</span>
                         {v.files.length > 1 ? <span className="pill">{v.files.length} shards</span> : null}

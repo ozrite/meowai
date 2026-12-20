@@ -19,7 +19,7 @@ import {
 } from "../chatStore";
 import { setLive, useLive } from "../live";
 import { modelLabel } from "../lib";
-import { copyText, cx, formatBytes, formatDuration } from "../lib";
+import { copyText, cx, formatBytes, formatDuration, uid } from "../lib";
 import { errText } from "./Models";
 
 const MODEL_KEY = "meowai.selectedModel";
@@ -37,6 +37,16 @@ interface ChatSettings {
 const DEFAULT_SETTINGS: ChatSettings = {
   temperature: 0.7, maxTokens: 1024, system: "", thinking: false, agent: true,
 };
+
+/** One-click system prompts, like the prompt library in LM Studio / Msty. */
+const PROMPT_PRESETS: { id: string; label: string; system: string }[] = [
+  { id: "default", label: "Default", system: "" },
+  { id: "concise", label: "Concise", system: "Be concise and direct. Answer in the fewest words that fully answer the question. Use bullet points for lists." },
+  { id: "engineer", label: "Senior engineer", system: "You are a senior software engineer. Give correct, production-quality code with brief explanations. Prefer clarity over cleverness and point out edge cases." },
+  { id: "teacher", label: "Explain simply", system: "You are a patient teacher. Explain concepts in plain language with a concrete example, then finish with a two-sentence summary." },
+  { id: "editor", label: "Editor", system: "You are a sharp editor. Improve clarity, structure and tone while keeping the author's voice. Show the revised text first, then a short list of what changed." },
+  { id: "analyst", label: "Analyst", system: "You are a rigorous analyst. State your assumptions, show your reasoning step by step, and separate facts from estimates." },
+];
 
 function loadSettings(): ChatSettings {
   try {
@@ -123,6 +133,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   const [ejecting, setEjecting] = useState(false);
   const [settings, setSettings] = useState<ChatSettings>(loadSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [editingMsg, setEditingMsg] = useState<{ id: string; text: string } | null>(null);
   /** Enabled tools from the daemon: built-in internet/browser/computer + MCP. */
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [input, setInput] = useState("");
@@ -704,6 +715,73 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     void runCompletion(active.id, assistantId, wire, modelId, settings);
   };
 
+  /** Edit a previous user message, drop everything after it, and ask again. */
+  const resendEdited = (m: ChatMessage) => {
+    if (getInflight() || !active) return;
+    const text = (editingMsg?.id === m.id ? editingMsg.text : "").trim();
+    if (!text) return;
+    if (!modelId || !selected?.ready) {
+      ctx.toast("Select a ready model first.", "info");
+      return;
+    }
+    const msgs = active.messages;
+    const idx = msgs.findIndex((x) => x.id === m.id);
+    if (idx < 0) return;
+    const updated: ChatMessage = { ...m, content: text };
+    const wire = [...msgs.slice(0, idx), updated];
+    const now = Date.now();
+    const assistantId = `a_${now}_${Math.random().toString(36).slice(2, 7)}`;
+    dropFromMessage(active.id, m.id);
+    appendMessages(active.id, [
+      updated,
+      { id: assistantId, role: "assistant", content: "", pending: true, model: modelLabel(selected), createdAt: now },
+    ]);
+    setEditingMsg(null);
+    void runCompletion(active.id, assistantId, wire, modelId, settings);
+  };
+
+  /** Copy a whole chat into a fresh session (LM Studio-style Duplicate). */
+  const duplicateSession = (s: ChatSession) => {
+    const now = Date.now();
+    const copy = createSession(`${s.title.slice(0, 72)} (copy)`);
+    const msgs = s.messages.map((x) => ({ ...x, id: uid(x.role === "user" ? "u" : "a"), pending: false, createdAt: now }));
+    if (msgs.length) appendMessages(copy.id, msgs);
+    ctx.toast("Chat duplicated.", "ok");
+  };
+
+  /** Download the conversation as a Markdown file. */
+  const exportChat = (s: ChatSession) => {
+    const lines: string[] = [`# ${s.title}`, "", `_Exported from MeowAI · ${new Date().toLocaleString()}_`, ""];
+    for (const m of s.messages) {
+      if (m.role === "user") {
+        lines.push("## You", "", m.content, "");
+      } else {
+        lines.push(`## MeowAI${m.model ? ` · ${m.model}` : ""}`, "");
+        for (const tc of m.toolCalls ?? []) {
+          lines.push(`> Tool call \`${tc.name}\` — ${tc.error ? `error: ${tc.error}` : "ok"}`);
+        }
+        if (m.toolCalls?.length) lines.push("");
+        if (m.reasoning) {
+          lines.push("<details><summary>Thought process</summary>", "", m.reasoning, "", "</details>", "");
+        }
+        lines.push(m.content || "_(no reply)_", "");
+        if (m.error) lines.push(`> Error: ${m.error}`, "");
+        if (m.stopped) lines.push("_Stopped by user._", "");
+      }
+    }
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const safe = s.title.replace(/[^\w\- ]+/g, "").trim().slice(0, 48) || "meowai-chat";
+    a.href = url;
+    a.download = `${safe}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+    ctx.toast("Chat exported as Markdown.", "ok");
+  };
+
   const startNewChat = () => {
     if (active && active.messages.length === 0) {
       taRef.current?.focus();
@@ -809,6 +887,17 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             <span className="session-actions">
               <button
                 className="icon-btn"
+                title="Duplicate chat"
+                aria-label={`Duplicate ${s.title}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  duplicateSession(s);
+                }}
+              >
+                <Icon name="copy" size={13} />
+              </button>
+              <button
+                className="icon-btn"
                 title="Rename chat"
                 aria-label={`Rename ${s.title}`}
                 onClick={(e) => {
@@ -874,9 +963,62 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   const renderMessage = (m: ChatMessage, index: number, list: ChatMessage[]) => {
     const isLast = index === list.length - 1;
     if (m.role === "user") {
+      const editing = editingMsg?.id === m.id;
       return (
         <div className="msg user" key={m.id}>
-          <div className="bubble">{m.content}</div>
+          {editing ? (
+            <div className="edit-box">
+              <textarea
+                className="textarea"
+                rows={3}
+                autoFocus
+                aria-label="Edit message"
+                value={editingMsg.text}
+                onChange={(e) => setEditingMsg({ id: m.id, text: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    resendEdited(m);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setEditingMsg(null);
+                  }
+                }}
+              />
+              <div className="row" style={{ gap: 6, justifyContent: "flex-end", marginTop: 6 }}>
+                <button className="btn ghost sm" onClick={() => setEditingMsg(null)}>
+                  Cancel
+                </button>
+                <button
+                  className="btn primary sm"
+                  disabled={busy || !editingMsg.text.trim()}
+                  onClick={() => resendEdited(m)}
+                  title="Replace this message and regenerate from here (everything after it is removed)"
+                >
+                  <Icon name="send" size={13} /> Save &amp; resend
+                </button>
+              </div>
+              <div className="tiny muted" style={{ marginTop: 4, textAlign: "right" }}>
+                Replies after this message will be replaced.
+              </div>
+            </div>
+          ) : (
+            <div className="user-col">
+              <div className="bubble">{m.content}</div>
+              {!busy && !editingMsg ? (
+                <div className="msg-actions user-actions">
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => setEditingMsg({ id: m.id, text: m.content })}
+                    title="Edit this message and ask again"
+                  >
+                    <Icon name="edit" size={12} /> Edit
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          )}
         </div>
       );
     }
@@ -1248,6 +1390,14 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
           <div className="chat-modelbar-right">
             {selected?.quant ? <span className="pill hide-sm">{selected.quant}</span> : null}
             {selected && selected.fit ? <span className="hide-sm"><FitPill fit={selected.fit} short /></span> : null}
+            <button
+              className="btn ghost sm"
+              disabled={!active || active.messages.length === 0 || busy}
+              onClick={() => active && exportChat(active)}
+              title="Export this chat as a Markdown file"
+            >
+              <Icon name="download" size={14} /> <span className="hide-sm">Export</span>
+            </button>
             <button className="btn ghost sm" onClick={() => ctx.openModel()} title="Open Model Hub">
               <Icon name="download" size={14} /> Get models
             </button>
@@ -1380,6 +1530,23 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                     onChange={(e) => setSettings((s) => ({ ...s, system: e.target.value }))}
                   />
                 </label>
+                <div className="field small">
+                  <span>Prompt presets</span>
+                  <div className="preset-chips" role="group" aria-label="Prompt presets">
+                    {PROMPT_PRESETS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={cx("preset-chip", settings.system === p.system && "active")}
+                        aria-pressed={settings.system === p.system}
+                        title={p.system || "No system prompt — the model's default behavior"}
+                        onClick={() => setSettings((s) => ({ ...s, system: p.system }))}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <div className="tiny muted">
                   Tip: <b>Thinking</b> only affects reasoning models (Qwen3 / Qwen3.5 style). Other models ignore it.
                 </div>
