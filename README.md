@@ -278,9 +278,9 @@ crates/meowd/            daemon + CLI binary
 apps/web/                React 19 + Vite Studio UI (built → dist/, served by meowd)
 apps/desktop/            Tauri v2 shell + bundled daemon/web/llama runtime
 site/                    GitHub Pages landing page (screenshots + donate.json)
-scripts/                 meowai CLI wrapper · bootstrap-llama.sh · build-desktop.sh · make-icons.py · mcp-demo-server.mjs
+scripts/                 meowai CLI wrapper · bootstrap-llama.sh · build-desktop.sh · deploy-pages.sh · make-icons.py · mcp-demo-server.mjs
 docs/                    architecture · api · stream-engine · agent-tools · extending · roadmap
-.github/                 CI + Pages workflows · FUNDING.yml
+.github/                 FUNDING.yml · docs/ci/ holds CI workflow templates (activate after granting the `workflow` scope)
 ```
 
 ## Development

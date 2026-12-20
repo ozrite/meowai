@@ -65,7 +65,7 @@ Include:
 For model-fit problems, include the model repo, quant, and the Fit Engine label you saw.
 
 ## Releases (maintainers)
-1. Merge to `main`; CI and the Pages workflow run automatically.
+1. Merge to `main`; the landing page is redeployed with `./scripts/deploy-pages.sh` (pushes `site/` to the `gh-pages` branch that Pages serves). CI/Pages templates live in `docs/ci/`; a token with the GitHub `workflow` scope (`gh auth refresh -h github.com -s workflow`) can restore them to `.github/workflows/` to run CI automatically.
 2. macOS: `scripts/build-desktop.sh` → DMG at `apps/desktop/src-tauri/target/release/bundle/dmg/MeowAI_<version>_aarch64.dmg`.
 3. Tag + publish a GitHub Release with:
    - `MeowAI_<version>_aarch64.dmg` and a copy named `MeowAI_aarch64.dmg` (stable name used by the landing page download button),
