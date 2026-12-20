@@ -1,213 +1,342 @@
+<div align="center">
+
+<img src="site/assets/icon.png" width="116" alt="MeowAI logo" />
+
 # MeowAI
 
-**A local, open-source AI workbench — one folder, one command, MIT licensed.**
+**Run 35B+ frontier sparse-MoE models on a 16 GB laptop — locally, in one accountable folder.**
 
-MeowAI runs Hugging Face GGUF models on your own machine and exposes them through an OpenAI-compatible API. A built-in **Fit Engine** estimates whether each quant will run comfortably on *this* machine before you download a byte, and once downloaded, MeowAI loads, chats with, and unloads models for you. Everything — database, models, partial downloads, runtime, logs, cache, and extension definitions — lives inside **one accountable folder**.
+MeowAI is an MIT-licensed, open-source local AI workbench: a native Rust daemon with a **Stream Engine** for oversized sparse-MoE models, a **Fit Engine** that tells you what will run *before* you download, a one-click **Hugging Face GGUF hub**, an **OpenAI-compatible API** with scoped keys, built-in **agent tools + MCP**, and a modern Studio UI — desktop app and web UI. Everything it creates lives inside a single root folder (`~/.meowai`).
 
-> Status: v0.1.0. Local inference, model hub, fit engine, API gateway, artifact ledger, and web UI are implemented and tested end-to-end on macOS (Apple Silicon). See [docs/roadmap.md](docs/roadmap.md) for what is next (extra backends, tiered MoE runtime, desktop packaging).
+[![License: MIT](https://img.shields.io/badge/License-MIT-7C5CFF.svg?style=flat-square)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/ozrite/meowai?style=flat-square&color=34D399&label=release)](https://github.com/ozrite/meowai/releases)
+[![Platform](https://img.shields.io/badge/platform-macOS%20arm64%20%C2%B7%20Linux%20%C2%B7%20Windows-0EA5E9?style=flat-square)](#install)
+[![Rust](https://img.shields.io/badge/Rust-1.85%2B-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![PRs welcome](https://img.shields.io/badge/PRs-welcome-7C5CFF.svg?style=flat-square)](CONTRIBUTING.md)
+[![Stars](https://img.shields.io/github/stars/ozrite/meowai?style=flat-square&color=FBBF24&logo=github)](https://github.com/ozrite/meowai/stargazers)
+
+[**Download for macOS**](https://github.com/ozrite/meowai/releases/latest) ·
+[**Landing page**](https://ozrite.github.io/meowai/) ·
+[**Docs**](docs/) ·
+[**Donate ♥**](#donate)
+
+<img src="site/assets/chat.jpg" alt="MeowAI chat with Qwen4-35B-A3B Uncensored running live on the Stream Engine on a 16 GB Apple M3" width="860" />
+
+<sub>Real screenshot: Qwen4-35B-A3B Uncensored (22.41 GB) answering on a 16 GB Apple M3 — Stream Engine live, 3.1 GB RAM still free.</sub>
+
+</div>
 
 ---
 
-## Why MeowAI
+## What is MeowAI?
 
-- **Truly local.** Prompts never leave your machine unless you explicitly expose the daemon on your network.
-- **Honest hardware fit.** Fit Engine looks at RAM, GPU/unified memory, free disk, GGUF metadata, and MoE structure — then labels each quant *Runs great*, *Fits with offload*, *Disk-stream only*, or *Too big*, with a recommended context size.
-- **One accountable root.** `MEOWAI_HOME` (default `~/.meowai`, dev `.meowai/`) holds every artifact. A SQLite ledger tracks each file from `pending → downloading → verifying → ready` (plus `interrupted`, `failed`, `missing`). Nothing is untracked: `meowai doctor` finds orphans and missing pieces; `meowai repair` reconciles.
-- **Resumable downloads.** Sharded GGUF groups download sequentially into `.part` files with HTTP Range resume, progress persisted in the DB, and SHA-256 verification where Hugging Face publishes it. Files are atomically moved into place on completion.
-- **Easy models, features, MCP, and skills.** Presets for uncensored and frontier models, full Hugging Face GGUF search, and CRUD management for extensions (`feature`, `mcp`, `skill`, `tool`).
-- **OpenAI-compatible API with scoped keys.** One base URL for chat, completions, embeddings, and responses, authenticated with hashed bearer keys and scopes (`chat`, `models:read`, `models:download`, `extensions`, `admin`).
-- **Fast where it counts.** Native Rust daemon, streaming SSE passed straight through, llama.cpp under the hood (Metal on Apple Silicon, plus CUDA/Vulkan/CPU builds).
-- **Open-source only.** MIT-licensed code; llama.cpp runtime is MIT; models keep their own licenses shown in the UI.
+MeowAI is a complete local inference studio — think *LM Studio / Unsloth Studio style*, rebuilt around three opinions:
+
+1. **One accountable folder.** Models, partial downloads, database, runtime, logs, cache, and extension definitions are all under `MEOWAI_HOME` (`~/.meowai`, or `.meowai/` in a dev checkout). Nothing is scattered across `~/Library`, `/tmp`, or `~/.cache`. Uninstalling is removing the app; deleting everything is removing one folder.
+2. **Honest fit before bytes.** The **Fit Engine** reads your actual memory, GPUs, free disk, and the GGUF's own metadata — then labels every quant *Runs great*, *Fits with offload*, *Disk-stream only*, or *Too big*, with a recommended context size.
+3. **Frontier models on ordinary hardware.** The **Stream Engine** targets sparse mixture-of-experts releases (Qwen4-35B-A3B uncensored, DeepSeek V4.1 Flash, Kimi K3 class) that are far larger than RAM: hot experts stay cached on the GPU, cold experts stream straight from SSD, and large lookup tables stay lazily memory-mapped.
+
+Created and maintained by **[Asad Rashid (@ozrite)](https://github.com/ozrite)** · MIT licensed · no telemetry · no paywall.
+
+> **Status: v0.1.0.** Local inference, Stream Engine, Fit Engine, model hub, parallel resumable downloads, API gateway, agent tools, MCP, web UI and packaged desktop app are implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`docs/roadmap.md`](docs/roadmap.md) for what's next.
 
 ---
 
-## Quick start
+## A real run, not a render
+
+Measured on the author's Apple M3, **16 GB unified RAM**, 8 cores, macOS 26 — installed release build:
+
+| Model (GGUF) | Size | Engine | Prompt eval | Decode |
+| --- | --- | --- | --- | --- |
+| **Qwen4-35B-A3B Uncensored IQ2_XXS** (uncensored frontier MoE) | **22.41 GB** | **MeowAI Stream** (`--moe-cache-mib 4778`, lazy Engram, q4 KV, ctx 8192) | 1252 tok in 19.7 s → **~63.6 tok/s** | 12 tok in 1.77 s → **~6.2 tok/s** |
+| Qwen3.5-4B Uncensored Heretic Q4_K_M (starter dense) | 2.78 GB | llama.cpp full-GPU (`runs great`) | — | noticeably faster than streaming; fits entirely in RAM |
+
+Quality warning worth saying out loud: IQ2_XXS is a very aggressive 2-bit quant. It makes 22 GB fit; keep expectations calibrated, and use a larger quant whenever you have the memory.
+
+> **Honest caveats.** These are single early runs with a 12-token sample on one machine — directional, not a benchmark suite. Speed varies with quant, context length, thermals, RAM pressure and background apps. The 6.2 tok/s figure is the *Stream Engine* profile for a model that does not fit; small models that fit fully on the GPU are much faster and use the standard llama.cpp path. MeowAI never promises OOM-free execution. How the profile is chosen: [`docs/stream-engine.md`](docs/stream-engine.md).
+
+---
+
+## Features
+
+### 🌊 Stream Engine — big sparse-MoE models in small memory
+When a sparse-MoE model is too large to keep resident but fits on disk, MeowAI stops trying to cram it in and switches to a streaming profile:
+
+- **Hot-expert cache on GPU** sized from memory actually free (≈ ⅓ of usable memory; 4.7 GB on a 16 GB M3) via `--moe-cache-mib`, all expert weights kept cacheable (`--cpu-moe --no-repack`, `--moe-cache-cpu-share 0`).
+- **Cold experts read directly from SSD** (`LLAMA_MOE_CACHE_DIRECT_IO=1`) so streamed reads never evict the hot cache or KV state.
+- **Qwen4 Engram tables** stay lazily memory-mapped (`--load-mode mmap --lazy-mode on`, `--override-tensor per_layer_token_embd=CPU`) — the reason a 22.4 GB model fits in 16 GB.
+- **Quantized KV cache** (q4_0 ≤ 16 GB, q8_0 ≥ 24 GB), context auto-capped to protect the budget (8192 on 16 GB), `--gpu-layers 99 --fit off --flash-attn on`.
+- **Future-aware**: automatically adds `--moe-cache-prefetch` when a newer llama.cpp runtime advertises it.
+- **Never traps you**: any startup failure falls back to the standard profile automatically. Toggle with `MEOWAI_STREAM=off`; tune with `MEOWAI_STREAM_MIB` / `MEOWAI_STREAM_CTX`.
+
+### 🎛 Fit Engine — know before you download
+- Uses RAM, available RAM, GPU/VRAM (NVIDIA, Apple unified, AMD/Intel), free disk, and GGUF metadata (architecture, layers, expert counts, KV-per-token).
+- Returns tier, headline, human-readable reasoning, recommended context, and disk-space need per variant.
+- Fit types: `great` · `good` · `offload` · `too_big` — shown as coloured pills across the Hub, library, chat and doctor.
+
+### 📦 Model Hub — Hugging Face GGUF, done right
+- Curated presets: **Qwen4-35B-A3B Uncensored**, **Qwen3.5-4B UNCENSORED heretic**, Qwen3.5 0.8B test model, DeepSeek V4.1 Flash 1214, Kimi K3.
+- Live Hugging Face GGUF search (sorted by downloads, uncensored-first filter) and repo inspection with fit estimate per quant.
+- **Split shards grouped automatically**; projector, mmproj, MTP, dflash, Engram table, LoRA/adapter and auxiliary companions filtered out of the variant picker.
+- **Parallel resumable downloads**: 24 ranged connections, 32 MiB chunks, on-disk JSON journal, HTTP Range resume across restarts, autosave progress, SHA-256 verification where the Hub publishes it, atomic move into `models/`.
+- Pause, cancel, resume, auto-retry with backoff; the ledger knows every part.
+
+### 🗂 One accountable folder + ledger
+SQLite (WAL) ledger for every artifact, API key, and extension. Status machine:
+
+`pending → downloading → verifying → ready` plus `interrupted`, `failed`, `missing`.
+
+`meowai doctor` checks layout, ledger, runtime, partials, orphan `.part` files, incomplete shard groups and disk space. `meowai repair` reconciles, registers untracked local GGUFs, removes orphan partials, and resumes incomplete downloads. Deleting a model removes its whole group and cleans empty directories — never anything outside `MEOWAI_HOME`.
+
+### 🛠 Agent tools, MCP, skills & features
+- 8 built-in tool definitions (enable/disable from the UI): web search, web fetch, real headless Chrome browser (read / HTML / screenshot), open link in your desktop browser, read/list/write files inside your home folder, and run shell commands. **Write and shell are off by default.**
+- Chat models can call tools during a reply: OpenAI-format `tools`, a bounded **4-round** loop, inline tool-step cards with arguments/output/duration, results fed back to the model.
+- **Stdio MCP servers** as extension records (`{"command": "...", "args": [...]}`), namespaced as `mcp__<server>__<tool>`; a tiny demo server ships in `scripts/mcp-demo-server.mjs`.
+- Extensions are `feature`, `mcp`, `skill`, or `tool` records stored in the ledger — add/edit/toggle/remove from the Extensions page or API.
+- Details: [`docs/agent-tools.md`](docs/agent-tools.md).
+
+### 🔌 OpenAI-compatible API with scoped keys
+`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`, `/v1/models`. Works with OpenAI SDKs, OpenCode, Continue, Cline, Aider, curl — anything OpenAI-compatible. Streaming SSE passes straight through.
+
+Scopes: `chat`, `models:read`, `models:download`, `extensions`, `admin`. Keys (`mk_…`) are Argon2id-hashed, shown once, revocable; last use is recorded. The desktop session key is loopback-protected in `run/local-api-key` (0600). `model: "auto"` (or a group id, filename, repo or keyword) loads a local model on demand.
+
+### 🎨 Studio UI
+React 19 + Vite + strict TypeScript, no UI framework bloat:
+- Chat with streaming markdown, collapsible *Thinking* (reasoning), tool-step cards, model loading/running animation, live token/s, per-message stats, copy, regenerate, Stop.
+- Chat history rail: rename (pencil or double-click), delete with confirmation, search.
+- Prominent **model selector** in the composer; **Thinking**, **Agent tools**, and **Chat settings** (temperature, max output tokens, system prompt) pills.
+- Model Hub, API Keys, Extensions, Storage & Health (doctor + one-click repair + ledger), Settings.
+- **Six hand-tuned themes** (Unsloth-inspired default, Amethyst, Ocean, Jade, Ember, Sakura) × light/dark, `⌘/Ctrl + J` toggles mode.
+- Accessible: keyboard paths, focus management, labels, reduced-motion-safe animations, responsive drawer on small windows.
+- Screenshots: [Chat](site/assets/chat.jpg) · [Model Hub](site/assets/model-hub.jpg) · [Storage & Health](site/assets/storage-health.jpg) · [Settings](site/assets/settings.jpg) · [Extensions](site/assets/extensions.jpg)
+
+### 🖥 Desktop app + web UI + CLI
+- **Tauri v2** shell bundles the `meowd` sidecar, web UI, and the llama.cpp runtime (`b13515`). First launch unpacks the runtime into `~/.meowai/bin/llama` (keeping the single-root rule), starts the daemon, and shows the app. No runtime installed on your machine is touched.
+- **Web UI** is served by `meowd` itself from `apps/web/dist` (or `MEOWAI_WEB_DIR`).
+- **CLI** (`scripts/meowai`): `setup · start · stop · restart · status · open · presets · search · install · models · load · unload · resume · remove · ask · keys · endpoints · doctor · repair · backup · update · uninstall`.
+
+---
+
+## Install
+
+### macOS (Apple Silicon) — download
+1. Grab **[`MeowAI_aarch64.dmg`](https://github.com/ozrite/meowai/releases/latest/download/MeowAI_aarch64.dmg)** from the [latest release](https://github.com/ozrite/meowai/releases) and verify it against [`SHA256SUMS.txt`](https://github.com/ozrite/meowai/releases/latest/download/SHA256SUMS.txt).
+2. Open the DMG and drag **MeowAI** to Applications.
+3. **First launch (unsigned build):** builds are not notarized yet, so macOS blocks a double-click downloaded from the internet. Use *System Settings → Privacy & Security → Open Anyway*, or run once:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/MeowAI.app
+   open /Applications/MeowAI.app
+   ```
+4. The app starts its daemon on `http://127.0.0.1:18787` and shows the Studio. Data lives in `~/.meowai`.
+
+Requirements for the DMG: **macOS 14+, Apple Silicon (arm64)**. The llama.cpp Metal runtime is bundled; no Homebrew, Python, or Xcode needed.
+
+### From source (macOS, Linux, and `meowd` on Windows)
+Requirements: Rust stable 1.85+, Node.js 20+ with npm, git, and for the desktop shell the [Tauri v2 prerequisites](https://tauri.app/start/prerequisites/).
 
 ```bash
-# 1. Build the daemon, web UI, and install the llama.cpp runtime into one folder
+git clone https://github.com/ozrite/meowai.git
+cd meowai
+
+# Option A — CLI wrapper does everything (build, runtime, model home)
+scripts/meowai setup        # builds release daemon, builds web UI, installs llama.cpp runtime into ~/.meowai/bin/llama
+scripts/meowai start
+scripts/meowai open         # opens the web UI at 127.0.0.1:18787
+
+# Option B — manual dev loop (uses .meowai/ as the home dir)
 cargo build --release -p meowd
 npm install && npm run build
-./target/release/meowd serve    # or: scripts/meowai setup && scripts/meowai start
-
-# 2. Open http://127.0.0.1:18787  (the daemon serves the UI it was built next to)
+./target/release/meowd serve
 ```
 
-Or use the CLI wrapper `scripts/meowai` (put `scripts/` on your `PATH`, or symlink `meowai`):
+Build the packaged macOS desktop app (`MeowAI.app` + `.dmg`):
 
 ```bash
-meowai setup                          # build, install llama.cpp runtime into ~/.meowai/bin/llama
-meowai start                          # start the daemon in the background
-meowai open                           # open the web UI
-meowai presets                        # curated models (Qwen4 35B-A3B Uncensored…)
-meowai search qwen4 uncensored        # search Hugging Face GGUF repos
-meowai install AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF
-meowai install unsloth/Qwen3.5-0.8B-GGUF   # picks a quant that fits this machine
-meowai load <model>
-meowai ask "Explain KV caching in one paragraph."
-meowai doctor
+npm run build:desktop       # → apps/desktop/src-tauri/target/release/bundle/{macos,dmg}/
 ```
 
-> Development tip: the default port is `18787` (chosen to avoid clashing with common local services). Override it with `MEOWAI_BIND=127.0.0.1:<port>` if something else uses it.
-> In a repo checkout, the debug daemon stores data in `.meowai/`; release builds use `~/.meowai/`.
+---
+
+## Use it
+
+### In the Studio
+Open **Model Hub** → pick a preset or search Hugging Face → choose a quant (the fit pill tells you what will happen) → **Download**. When it's ready, click **Load** or just open **Chat** and send a message: if the model isn't loaded, the selector's **Live / On demand** pill shows its state and MeowAI loads it for you.
+
+### CLI
+```bash
+meowai presets                          # curated models
+meowai search qwen4 uncensored          # search Hugging Face GGUF
+meowai install AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF   # picks a quant that fits
+meowai models                           # library + status
+meowai load <model>                     # load now (--ctx N to choose context)
+meowai ask "Explain KV caching in one paragraph."
+meowai keys create "opencode" chat models:read
+meowai doctor && meowai repair
+```
+
+`meowd` itself: `meowd serve` (default) · `meowd doctor` · `meowd key …` · `meowd presets` · `meowd --version`.
 
 ### Point your existing tools at MeowAI
-
 ```bash
 export OPENAI_BASE_URL=http://127.0.0.1:18787/v1
-export OPENAI_API_KEY=mk_...          # create one with `meowai keys create`, or from the UI
+export OPENAI_API_KEY=mk_...            # API Keys page, or: meowai keys create
 ```
-
-Works with the OpenAI SDKs, OpenCode, Continue, Cline, Aider, curl, and anything else that speaks the OpenAI HTTP API.
-
 ```bash
 curl http://127.0.0.1:18787/v1/chat/completions \
   -H "Authorization: Bearer $MEOWAI_API_KEY" -H "Content-Type: application/json" \
   -d '{"model":"auto","messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
-`model: "auto"` (or a model id, group id, filename, or keyword) makes the daemon load the right local model on demand.
+### Environment
+`MEOWAI_HOME` · `MEOWAI_BIND` (default `127.0.0.1:18787`) · `MEOWAI_LLAMA_SERVER` · `MEOWAI_HF_ENDPOINT` · `HF_TOKEN` · `MEOWAI_IDLE_UNLOAD_SECS` (900) · `MEOWAI_RESERVE_RAM_MIB` (2048) · `MEOWAI_STARTUP_TIMEOUT_SECS` (180) · `MEOWAI_LOCAL_BOOTSTRAP` (1) · `MEOWAI_WEB_DIR` · `MEOWAI_STREAM` / `MEOWAI_STREAM_MIB` / `MEOWAI_STREAM_CTX` — see [`.env.example`](.env.example).
 
 ---
 
 ## The single accountable folder
 
 ```
-~/.meowai/                     (MEOWAI_HOME; dev: .meowai/)
+~/.meowai/                      MEOWAI_HOME (dev checkout: .meowai/)
 ├── bin/
-│   ├── meowd                  daemon binary (when installed)
-│   └── llama/                 llama.cpp runtime + libraries (installed by setup)
-├── cache/                     cached Hub metadata
-├── db/
-│   └── meowai.db              SQLite ledger: artifacts, API keys, extensions
-├── downloads/
-│   └── <artifact>.part        in-flight downloads (resumable, ledger-tracked)
+│   ├── meowd                  installed daemon binary (when installed)
+│   └── llama/                 llama.cpp llama-server + dylibs (installed by setup)
+├── cache/                     cached Hugging Face metadata
+├── db/meowai.db               SQLite WAL ledger: artifacts, API keys, extensions
+├── downloads/<artifact>.part  in-flight ranged downloads (+ .part.json journal)
 ├── logs/
-│   └── llama-server.log       engine logs
-├── models/
-│   └── <author>/<repo>/<file>.gguf
-├── run/
-│   ├── local-api-key          loopback desktop key (0600)
-│   └── meowd.pid
-
+│   ├── meowd.log              daemon log (desktop app)
+│   └── llama-server.log       engine log
+├── models/<author>/<repo>/…   complete, verified GGUFs
+└── run/
+    ├── local-api-key          loopback desktop key (0600)
+    └── meowd.pid
 ```
 
-**Nothing dangles.** Every model file, shard, partial download, and runtime is an artifact row in the ledger. On startup and on `doctor`, MeowAI reconciles the DB against the disk:
-
-| Status | Meaning | What happens |
+| Ledger status | Meaning | What MeowAI does |
 | --- | --- | --- |
 | `pending` | Planned, no bytes yet | Download can start |
-| `downloading` | Streamed into `.part` | Resume from bytes on disk after a crash |
-| `verifying` | Bytes complete, hashing | SHA-256 checked, then atomically moved to `models/` |
-| `ready` | Complete and verified | Loadable (all shards of a group required) |
-| `interrupted` | Stopped or process died mid-download | `resume` / `repair` continues |
-| `failed` | Error (network, size, checksum) | Error text kept in the ledger; retry resumes/restarts |
-| `missing` | Ledger says ready, file is gone | Shown in `doctor`; `repair` reconciles, re-download fixes |
+| `downloading` | Ranged chunks in `<artifact>.part` | Resume from bytes on disk after a crash |
+| `verifying` | Bytes complete, hashing | SHA-256 check, then atomic rename into `models/` |
+| `ready` | Complete and verified | Loadable (all shards of the group present) |
+| `interrupted` | Stopped or process died mid-download | Resume / repair continues |
+| `failed` | Network / size / checksum error | Error kept in ledger; retry resumes or restarts |
+| `missing` | Ledger says ready, file vanished | Reported by `doctor`; `repair` reconciles |
 
-`meowai doctor` reports: root folder layout, ledger consistency, runtime availability, download/partial accounting, orphan `.part` files, incomplete shard groups, and free disk space. `meowai repair` reconciles the ledger, registers untracked local GGUFs under `models/`, removes orphan `.part` files, and resumes incomplete downloads.
-
-Deleting a model removes every file of its group and cleans up empty directories, but never touches anything outside `MEOWAI_HOME`. Uninstalling is the scoped `meowai uninstall` (keeps models unless `--purge`).
+Nothing dangles: startup and `doctor` reconcile the database against the disk; `repair` fixes drift, registers untracked local GGUFs, removes orphan partials, resumes incomplete groups. Delete a model → every file of its group is removed and empty directories cleaned, never outside `MEOWAI_HOME`.
 
 ---
 
-## Fit Engine
+## How it works
 
-For each variant the daemon knows the file sizes (and full GGUF metadata once the first shard is local). It estimates:
+```mermaid
+flowchart LR
+  U["Studio UI (React 19)<br/>or any OpenAI client"] -->|HTTP + API key| D["meowd · Axum (Rust)"]
+  D --> L[("SQLite ledger<br/>db/meowai.db")]
+  D --> H["Hub<br/>HF search · fit · ranged resumable downloads"]
+  D --> F["Fit Engine<br/>RAM · GPU · disk · GGUF metadata"]
+  D --> K["Agent tools + MCP<br/>8 built-ins · stdio MCP"]
+  D --> E["Engine supervisor<br/>Stream Engine / standard profile"]
+  E -->|spawns on a free loopback port| S["llama-server (llama.cpp b13515)"]
+  S -->|OpenAI SSE| U
+  H --> M[("models/ · downloads/")]
+```
 
-- model weights (using MoE-aware minimum footprint on unified memory machines),
-- KV cache for a candidate context (`ctx × kv-per-token`),
-- ~600 MiB runtime overhead and a configurable RAM reserve (`MEOWAI_RESERVE_RAM_MIB`, default 2048),
-- fit against discrete VRAM in hybrid GPU mode, or unified memory, or CPU.
+- **Daemon** — `crates/meow-core` is a library: `config`, `hardware`, `gguf` (dependency-free metadata parser), `fit`, `db`, `inventory` (reconcile/doctor/repair), `keys`, `hub`, `stream` (planner), `tools` (built-ins + MCP), `engine` (supervisor + SSE proxy), `server` (Axum routes). `crates/meowd` is the thin binary/CLI.
+- **Request flow** — an authorized `/v1/*` call resolves the model, loads it on demand (unloading any previous model), rewrites the request to the canonical model id, and streams the response back chunk-by-chunk. Idle models auto-unload (900 s) so memory stays free for your other apps.
+- **Why Rust + llama.cpp** — Rust gives fast, small, safe binaries and a single static-ish download; llama.cpp is the universal open-source GGUF runtime (Metal / CUDA / Vulkan / ROCm / CPU). MeowAI adds orchestration, fit intelligence, streaming strategy, the hub, the ledger, the API layer, the agent loop and the UI.
+- **Desktop shell** — `apps/desktop` is a small Tauri v2 wrapper around the same UI + `meowd`; the public release intentionally keeps the standard OS webview so the bundle stays small.
 
-| Tier | Label | Behaviour |
+More: [`docs/architecture.md`](docs/architecture.md) · [`docs/stream-engine.md`](docs/stream-engine.md) · [`docs/api.md`](docs/api.md) · [`docs/agent-tools.md`](docs/agent-tools.md) · [`docs/extending.md`](docs/extending.md) · [`docs/roadmap.md`](docs/roadmap.md)
+
+---
+
+## Technology stack
+
+| Layer | What we use | Why |
 | --- | --- | --- |
-| `great` | Runs great | Fits comfortably; recommended context chosen |
-| `good` | Fits with offload | Fits with careful context sizing |
-| `offload` | Disk-stream only | Part lives in RAM/SSD; slow tokens, no OOM guarantee |
-| `too_big` | Too big | Larger than budget; can only be attempted as streaming |
-
-When loading, the engine decides GPU vs CPU execution automatically. GPU mode passes `--gpu-layers auto --fit on --fit-target <reserve> --fit-ctx 4096` so llama.cpp adapts to the memory actually available; CPU-only or oversized models use `--gpu-layers 0 --fit off` with tuned thread count. For sparse-MoE models that exceed free memory, the **Stream Engine** ([docs/stream-engine.md](docs/stream-engine.md)) sizes a hot-expert cache, keeps cold experts streaming directly from SSD, lazily maps Engram tables where supported, and automatically falls back to the standard profile if llama.cpp rejects a flag. Extensions, MCP servers, skills, and tools are stored in the ledger (`db/meowai.db`) and managed from the UI or API — no loose config files.
-
----
-
-## What's in the box
-
-| Area | What you get |
-| --- | --- |
-| **Engine** (`meow-core/engine.rs`) | Launches llama-server on a free loopback port, waits for health, proxies OpenAI requests and SSE streams, idle auto-unload (default 900 s), single loaded model at a time, clean shutdown with no orphan processes |
-| **Hub** (`hub.rs`) | Hugging Face GGUF search, repo details, variant grouping (sharded GGUFs grouped, mmproj/LoRA projectors filtered), per-variant fit, resumable verified downloads, pause/resume/cancel |
-| **Presets** | Qwen4 35B-A3B Uncensored, Qwen3.5 4B UNCENSORED heretic, Qwen3.5 0.8B (quick test), DeepSeek V4.1 Flash 1214, Kimi K3 |
-| **Keys** (`keys.rs`) | Argon2id-hashed keys (`mk_…`), prefix lookup, scopes, revocation, last-used timestamps, loopback-only `/api/bootstrap` for the desktop |
-| **Ledger** (`db.rs`, `inventory.rs`) | SQLite WAL, artifact state machine, reconcile/repair, doctor checks |
-| **Extensions** | Add/edit/toggle/remove `feature`, `mcp`, `skill`, and `tool` records stored in the ledger. Ships 8 built-in agent tools (web search, web fetch, headless Chrome, open-in-browser, read/list/write files inside your home folder, shell) plus stdio MCP servers — see [docs/agent-tools.md](docs/agent-tools.md) |
-| **Agent tools** (`tools.rs`) | Model-initiated tool calls during chat: DuckDuckGo search, page fetch, real headless Chrome (read/HTML/screenshot), desktop browser open, home-scoped file access, opt-in write/shell, MCP `tools/list` + `tools/call`. Bounded 4-round loop, inline tool step cards, `GET /api/tools` + `POST /api/tools/call` |
-| **Web UI** (`apps/web`) | React 19 + Vite, Unsloth-style Studio outlook. Chat with streaming markdown/reasoning/tool calls, rename/delete chats, prominent model selector in the composer, Thinking & Agent tools pills, live working animation, Model Hub (library, presets, HF search, quant fit), API keys, extensions, Storage & Health/doctor/repair, Settings. Six accent themes (Unsloth default) × light/dark, keyboard ⌘/Ctrl+J |
-| **CLI** (`scripts/meowai`, `meowd`) | setup, start/stop/status, models, load/unload, install, search, presets, ask, keys, endpoints, doctor, repair, backup, update, uninstall |
-| **Desktop** (`apps/desktop`) | Tauri v2 shell option (see below) |
+| Core daemon | **Rust** (stable, 2021 edition), **Tokio** async runtime, **Axum 0.8** + `tower-http` | Fast native binary, streaming, clean async HTTP |
+| HTTP client | **reqwest 0.12** with **rustls** (no OpenSSL dependency), streaming bytes | Ranged Hub downloads + SSE proxying, portable builds |
+| Storage | **SQLite** via **rusqlite** (bundled, WAL mode) | One portable ledger file, transactional artifact/key/extension state |
+| Crypto / auth | **argon2** (Argon2id) password hashing, random `mk_…` API keys, `sha2` + `hex` for artifact checks, scoped capability checks | Keys are never stored in the clear; per-client least privilege |
+| Hardware | **sysinfo** + platform probes (Metal/unified memory, NVIDIA/AMD detection) | Feed the Fit Engine with real numbers |
+| GGUF parsing | Custom, dependency-free reader in `gguf.rs` | Fit estimates before the whole model exists locally |
+| Inference runtime | **llama.cpp** (`llama-server`, pinned build `b13515`, MIT) with Metal / CUDA / Vulkan / CPU backends | Proven GGUF kernel coverage across GPUs and OSes |
+| Streaming strategy | **MeowAI Stream Engine** (`stream.rs` → llama.cpp flags) | Hot MoE expert cache, direct-I/O cold experts, lazy Engram mmap |
+| Agent tools & MCP | Built-in **Rust** tools (DuckDuckGo search/fetch, headless Chromium via local Chrome in `--headless=new` mode, file ops, shell) + **JSON-RPC 2.0** stdio MCP client | Local-first agentic workflows with no extra services required — see [`docs/agent-tools.md`](docs/agent-tools.md) |
+| Web UI | **React 19**, **Vite 7**, **TypeScript 5.9** (strict), hand-written CSS design tokens, inline SVG icons | Instant bundle, no CSS framework bloat, six themes × light/dark |
+| Desktop app | **Tauri v2** + Rust shell | Small bundle with native window; bundles daemon + web + runtime |
+| Landing page | Static **HTML/CSS/JS** in `site/`, deployed by **GitHub Pages** via Actions | Loads fast, zero build step, easy to fork |
+| CLI & scripts | Bash wrapper (`scripts/meowai`), `clap` inside `meowd`, `scripts/bootstrap-llama.sh` | One command to install, run and repair |
+| Tests & CI | `cargo test --workspace` (fit, hardware, GGUF, hub grouping, inventory, Stream planner, MCP helpers), strict `tsc --noEmit`, GitHub Actions matrix (Ubuntu / macOS / Windows) | Confidence in every PR |
 
 ---
 
-## Commands
+## Project layout
 
 ```
-meowai setup          Build/install runtime into the single folder
-meowai start|stop|restart|status|open
-meowai presets | search <query> | install <repo> [variant] | models
-meowai load <model> | unload | resume [model] | remove <model>
-meowai ask <prompt> [-n max_tokens] [-T temperature]
-meowai keys [list|create <name> [scopes…]|revoke <id>|local]
-meowai endpoints | doctor | repair | backup <zip> | update
-meowai home | uninstall [--purge]
+crates/meow-core/        Rust library: config · hardware · gguf · fit · db · inventory · keys · hub · stream · tools · engine · server
+crates/meowd/            daemon + CLI binary
+apps/web/                React 19 + Vite Studio UI (built → dist/, served by meowd)
+apps/desktop/            Tauri v2 shell + bundled daemon/web/llama runtime
+site/                    GitHub Pages landing page (screenshots + donate.json)
+scripts/                 meowai CLI wrapper · bootstrap-llama.sh · build-desktop.sh · make-icons.py · mcp-demo-server.mjs
+docs/                    architecture · api · stream-engine · agent-tools · extending · roadmap
+.github/                 CI + Pages workflows · FUNDING.yml
 ```
-
-`meowd` is the daemon binary itself: `meowd serve` (default), `meowd doctor`, `meowd key …`, `meowd presets`, `meowd --version`.
-
-Environment: `MEOWAI_HOME`, `MEOWAI_BIND`, `MEOWAI_LLAMA_SERVER`, `MEOWAI_HF_ENDPOINT`, `HF_TOKEN`, `MEOWAI_IDLE_UNLOAD_SECS`, `MEOWAI_RESERVE_RAM_MIB`, `MEOWAI_STARTUP_TIMEOUT_SECS`, `MEOWAI_LOCAL_BOOTSTRAP`, `MEOWAI_WEB_DIR` — see [.env.example](.env.example) and `docs/api.md`.
-
----
 
 ## Development
 
 ```bash
-cargo test --workspace                     # 22 unit tests: fit, hardware, gguf, hub grouping, inventory, Stream planner, MCP helpers
+cargo test --workspace        # Rust tests
 cargo build -p meowd
 npm install
-npm run typecheck                          # strict TypeScript
-npm run dev                                # Vite dev server proxy → daemon
-npm run build                              # builds apps/web/dist, served by meowd
-npm run dev:desktop                        # Tauri dev window (requires Rust + Tauri CLI)
-npm run build:desktop                      # self-contained .app + .dmg (bundles meowd, UI, llama-server)
+npm run typecheck             # strict TypeScript
+npm run dev                   # Vite dev server proxying /api,/v1,/health → daemon
+npm run build                 # builds apps/web/dist
+npm run build:desktop         # MeowAI.app + DMG (macOS)
 ```
 
-`build:desktop` runs [`scripts/build-desktop.sh`](scripts/build-desktop.sh): it compiles `meowd` in release, stages it as the Tauri sidecar (`binaries/meowd-<triple>`), stages the pinned `llama.cpp` runtime under `resources/llama/`, builds the web UI, and bundles everything. The desktop shell unpacks the runtime into `~/.meowai/bin/llama` on first launch (so the single accountable root still holds every file) and starts `meowd` on `127.0.0.1:18787`. On macOS the results land in `apps/desktop/src-tauri/target/release/bundle/`:
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution flow, release steps and house rules, and [SECURITY.md](SECURITY.md) for the threat model and private vulnerability reporting.
 
-```
-bundle/macos/MeowAI.app
-bundle/dmg/MeowAI_0.1.0_aarch64.dmg
-```
+---
 
-Layout:
+## Donate ♥
 
-```
-crates/meow-core/       library: config, db, hardware, gguf, fit, inventory, keys, hub, engine, stream, tools, server
-crates/meowd/           daemon binary + CLI
-apps/web/               React 19 + Vite UI (built and served by meowd)
-apps/desktop/           Tauri v2 desktop shell + bundled runtime sidecar (optional)
-scripts/meowai          bash CLI wrapper
-scripts/bootstrap-llama.sh
-scripts/build-desktop.sh
-scripts/mcp-demo-server.mjs   tiny example MCP stdio server
-docs/                   architecture, API reference, extending, agent tools, Stream Engine, roadmap
-.github/workflows/      CI
-```
+MeowAI is free, MIT-licensed and ad-free. Donations fund Apple Developer notarization, test hardware, model-download bandwidth and development time.
 
-More:
-- [docs/architecture.md](docs/architecture.md) — how the pieces fit, ledger design, download and engine lifecycle, security model
-- [docs/api.md](docs/api.md) — REST API and OpenAI-compatible endpoints
-- [docs/agent-tools.md](docs/agent-tools.md) — built-in agent tools, safety boundaries, the tool loop, and MCP servers
-- [docs/stream-engine.md](docs/stream-engine.md) — running large sparse-MoE models in limited unified memory
-- [docs/extending.md](docs/extending.md) — adding presets, MCP servers, skills, features, backends
-- [docs/roadmap.md](docs/roadmap.md) — roadmap and research direction (tiered MoE runtime, MLX, SSD streaming)
+- **GitHub Sponsors (primary):** [github.com/sponsors/ozrite](https://github.com/sponsors/ozrite)
+- **Buy Me a Coffee:** coming once the page is live (`buymeacoffee.com/ozrite` is not active yet — not linked on purpose)
+- **Crypto** — full list with networks and copy buttons: [`DONATE.md`](DONATE.md) · landing page [donate section](https://ozrite.github.io/meowai/#donate)
+  - **BTC (primary):** `bc1qlhjngl4q2ccs8cxx6hcgp2mjx47efdhaxnwmt3`
+  - **EVM** (Ethereum · BNB · Polygon · Arbitrum · Optimism · Base · Aurora): `0x6d49Fc067cD324315F9A9812ba88E7f839ec47A3`
+  - LTC · DOGE · TRON (TRC-20) · Tron EVM shadow · SOL are listed in `DONATE.md`.
+
+Always verify addresses in the repository itself (`DONATE.md` / `site/donate.json`), never from screenshots or DMs. Send only on the listed network.
+
+A ⭐ star, a bug report, or a PR is worth just as much as a donation.
+
+---
+
+## Credits
+
+**Created by [Asad Rashid](https://github.com/ozrite) — [@ozrite](https://github.com/ozrite).**
+Product idea, architecture, Stream Engine, Fit Engine, daemon, model hub, agent tools, UI, design, testing and maintenance.
+
+Built on the shoulders of open source and open weights:
+
+- **llama.cpp / ggml** — Georgi Gerganov and contributors (MIT). The universal GGUF inference runtime that powers every generation.
+- **Hugging Face** — Hub API, model hosting and the researchers/quanters who publish GGUF builds: the **Qwen team (Alibaba)** for Qwen4/Qwen3.5, **[Unsloth](https://unsloth.ai)** for quant recipes and Studio inspiration, **AtomicChat**, **dealignai**, **mradermacher**, **bartowski**, **0bserverx** and many other community quantizers; **Meta Superintelligence Labs** for the open-weights Muse Glimmer line.
+- **Rust ecosystem** — tokio, axum, tower, reqwest, rusqlite, argon2, sysinfo, serde, sha2, clap, tracing and friends.
+- **Frontend & desktop** — React, Vite, TypeScript, Tauri and the Tauri contributors.
+- **Testers, issue reporters and everyone who runs local models on a laptop** — thank you.
+
+Want to be listed after your first merged PR? Add yourself in the same PR (a `## Contributors` line in this section or in `CONTRIBUTING.md`).
+
+---
 
 ## License
 
-MIT © MeowAI Contributors. llama.cpp is MIT; downloaded models are subject to their own Hugging Face repositories' licenses (shown in the Hub UI).
+[MIT](LICENSE) © 2026 Asad Rashid and MeowAI Contributors.
+
+llama.cpp is MIT licensed. Downloaded model weights are not part of MeowAI and remain subject to their own licenses on Hugging Face (shown in the Hub UI). MeowAI is an independent project and is not affiliated with or endorsed by Meta, Qwen/Alibaba, Hugging Face, ggml-org or Unsloth.
+
+<div align="center"><sub>Made with care (and a lot of tokens) for everyone with a laptop and no API budget. 🐾</sub></div>
