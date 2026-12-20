@@ -20,6 +20,7 @@ use crate::{
         STATUS_MISSING, STATUS_PENDING, STATUS_READY, STATUS_VERIFYING,
     },
     fit::fmt_bytes,
+    hardware,
     gguf::{parse_shard, quant_from_filename, shard_group_key},
 };
 
@@ -653,6 +654,35 @@ pub fn doctor(config: &Config, db: &Db) -> Result<DoctorReport> {
         } else {
             format!("{} split model group(s) are incomplete", incomplete.len())
         },
+    });
+
+    // Memory pressure answers "will it run nicely right now?". A full RAM cache is
+    // fine; pressure warnings and swap thrash are what make the machine feel slow.
+    let hw = hardware::capture(&config.home);
+    let mem_facts = format!(
+        "{} RAM free of {} · swap {} / {}",
+        fmt_bytes(hw.available_ram_bytes),
+        fmt_bytes(hw.total_ram_bytes),
+        fmt_bytes(hw.swap_used_bytes),
+        fmt_bytes(hw.swap_total_bytes)
+    );
+    let (mp_status, mp_detail) = match hw.memory_pressure_level {
+        Some(4) => (
+            "fail",
+            format!("CRITICAL memory pressure · {mem_facts}. Unload a model or close apps."),
+        ),
+        Some(2) => (
+            "warn",
+            format!("WARNING memory pressure · {mem_facts}. Unload a model or close apps to relieve it."),
+        ),
+        Some(1) => ("pass", format!("Memory pressure is normal · {mem_facts}")),
+        Some(other) => ("pass", format!("Memory pressure level {other} · {mem_facts}")),
+        None => ("pass", mem_facts),
+    };
+    checks.push(Check {
+        status: mp_status.into(),
+        name: "Memory pressure".into(),
+        detail: mp_detail,
     });
 
     let free = fs2_free_space(&config.home);

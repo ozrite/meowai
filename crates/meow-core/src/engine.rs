@@ -97,6 +97,10 @@ impl Engine {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .context("building engine HTTP client")?;
+        // If a previous daemon died uncleanly (crash / force quit), its
+        // llama-server child may still be holding gigabytes of unified memory.
+        // Reap it before accepting any new work.
+        cleanup_stale_engine(&config);
         Ok(Self {
             inner: Arc::new(EngineInner {
                 config,
@@ -135,6 +139,7 @@ impl Engine {
             let _ = child.wait().await;
         }
         st.loaded = None;
+        let _ = std::fs::remove_file(engine_state_path(&self.inner.config));
     }
 
     pub async fn unload(&self) {
@@ -388,7 +393,39 @@ impl Engine {
         for idx in 0..attempt_count {
             let port = pick_port().context("allocating llama-server port")?;
             let specs = stream::plan_launch(&plan_input, port);
-            let spec = &specs[idx];
+            let mut spec = specs[idx].clone();
+            // Memory-tight machines: the standard profile uses f16 KV by default.
+            // If weights + KV + overhead would not fit in currently available
+            // memory, quantize KV (q8_0, or q4_0 when very tight) and turn flash
+            // attention on so loading does not push macOS deep into swap.
+            if spec.mode == stream::EngineMode::Standard
+                && !spec.args.iter().any(|a| a == "--cache-type-k")
+            {
+                let base = fit.weights_bytes.saturating_add(fit.overhead_bytes);
+                let avail = hw.available_ram_bytes;
+                if base.saturating_add(fit.kv_bytes) > avail {
+                    let kv = if base.saturating_add(fit.kv_bytes / 2) <= avail {
+                        "q8_0"
+                    } else {
+                        "q4_0"
+                    };
+                    spec.args.extend([
+                        "--flash-attn".to_string(),
+                        "on".to_string(),
+                        "--cache-type-k".to_string(),
+                        kv.to_string(),
+                        "--cache-type-v".to_string(),
+                        kv.to_string(),
+                    ]);
+                    spec.summary = format!("{} + {kv} KV (tight RAM)", spec.summary);
+                    tracing::info!(
+                        group = group_id,
+                        kv,
+                        "tight memory: quantizing standard-profile KV cache"
+                    );
+                }
+            }
+            let spec = &spec;
             let _ = writeln!(
                 log,
                 "\n[meowai] {} launching group={} file={} mode={} ctx={} fit={:?} ({})",
@@ -494,6 +531,7 @@ impl Engine {
                 info: info.clone(),
                 last_used_epoch: Arc::new(AtomicU64::new(now_secs().max(0) as u64)),
             });
+            write_engine_state(cfg, &info);
             tracing::info!(
                 group = group_id,
                 port,
@@ -648,3 +686,111 @@ fn env_flag_disabled(key: &str) -> bool {
         Err(_) => false,
     }
 }
+
+// ---- crash-safe engine state -------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineStateFile {
+    pid: u32,
+    port: u16,
+    group_id: String,
+    started_at: i64,
+}
+
+/// `run/engine.json`: written while a model is resident so a restarted daemon
+/// can reap an orphaned llama-server left behind by a crash or force quit.
+fn engine_state_path(config: &Config) -> std::path::PathBuf {
+    config.run_dir().join("engine.json")
+}
+
+fn write_engine_state(config: &Config, info: &LoadedInfo) {
+    let Some(pid) = info.pid else { return };
+    let state = EngineStateFile {
+        pid,
+        port: info.port,
+        group_id: info.group_id.clone(),
+        started_at: info.started_at,
+    };
+    let path = engine_state_path(config);
+    let Ok(text) = serde_json::to_string(&state) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn cleanup_stale_engine(config: &Config) {
+    let path = engine_state_path(config);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    match serde_json::from_str::<EngineStateFile>(&text) {
+        Ok(state) => {
+            if pid_is_our_llama(state.pid, &state.group_id) {
+                tracing::warn!(
+                    pid = state.pid,
+                    group = %state.group_id,
+                    "reaping orphaned llama-server from a previous run"
+                );
+                terminate_pid(state.pid);
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn pid_is_our_llama(pid: u32, group_id: &str) -> bool {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let cmd = String::from_utf8_lossy(&out.stdout);
+    // Guard against PID reuse: only signal a process that is unmistakably the
+    // llama-server instance launched for this exact model group.
+    cmd.contains("llama-server") && cmd.contains(group_id)
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn terminate_pid(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(100));
+        if !pid_alive(pid) {
+            return;
+        }
+    }
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+}
+
+#[cfg(not(unix))]
+fn pid_is_our_llama(_pid: u32, _group_id: &str) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+fn terminate_pid(_pid: u32) {}

@@ -199,6 +199,22 @@ export function fmtGiB(bytes: number): string {
   return gib >= 100 ? `${gib.toFixed(0)} GB` : `${gib.toFixed(1)} GB`;
 }
 
+/** macOS memory-pressure level (1 normal, 2 warning, 4 critical) → human label. */
+export function pressureLabel(level: number | null | undefined): string {
+  if (level === 1) return "Normal";
+  if (level === 2) return "Warning";
+  if (level === 4) return "Critical";
+  if (level == null) return "—";
+  return `Level ${level}`;
+}
+
+export function pressureTone(level: number | null | undefined): "ok" | "warn" | "bad" | "outline" {
+  if (level === 1) return "ok";
+  if (level === 2) return "warn";
+  if (level === 4) return "bad";
+  return "outline";
+}
+
 export function Topbar({
   page,
   ctx,
@@ -343,6 +359,18 @@ export function PulsePanel({ ctx, onClose }: { ctx: AppCtx; onClose: () => void 
         <span className="k"><Icon name="cpu" size={13} /> RAM free</span>
         <span className="v mono">{fmtGiB(hw.availableRamBytes)} / {fmtGiB(hw.totalRamBytes)}</span>
       </div>
+      <div className="pulse-row">
+        <span className="k"><Icon name="alert" size={13} /> Pressure</span>
+        <span className="v">
+          <span className={`pill ${pressureTone(hw.memoryPressureLevel)}`}>{pressureLabel(hw.memoryPressureLevel)}</span>
+        </span>
+      </div>
+      {hw.swapTotalBytes ? (
+        <div className="pulse-row">
+          <span className="k"><Icon name="disk" size={13} /> Swap used</span>
+          <span className="v mono">{fmtGiB(hw.swapUsedBytes ?? 0)} / {fmtGiB(hw.swapTotalBytes)}</span>
+        </div>
+      ) : null}
       <div className="pulse-row">
         <span className="k"><Icon name="disk" size={13} /> Disk free</span>
         <span className="v mono">{fmtGiB(hw.diskFreeBytes)}</span>

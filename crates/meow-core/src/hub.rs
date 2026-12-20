@@ -1182,6 +1182,9 @@ mod tests {
             disk_total_bytes: 1000 * 1024 * 1024 * 1024,
             disk_free_bytes: 500 * 1024 * 1024 * 1024,
             home_disk_free_bytes: 500 * 1024 * 1024 * 1024,
+            memory_pressure_level: Some(1),
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
             captured_at: 0,
         };
         let detail = build_model_detail("meow/test-uncensored-GGUF", &body, &hw, 2048);

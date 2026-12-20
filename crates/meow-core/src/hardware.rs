@@ -33,6 +33,13 @@ pub struct HardwareSnapshot {
     pub disk_free_bytes: u64,
     pub home_disk_free_bytes: u64,
     pub captured_at: i64,
+    /// macOS memory-pressure level: 1 = normal, 2 = warning, 4 = critical.
+    #[serde(default)]
+    pub memory_pressure_level: Option<u8>,
+    #[serde(default)]
+    pub swap_used_bytes: u64,
+    #[serde(default)]
+    pub swap_total_bytes: u64,
 }
 
 pub fn capture(home: &Path) -> HardwareSnapshot {
@@ -56,6 +63,8 @@ pub fn capture(home: &Path) -> HardwareSnapshot {
         || (cfg!(target_os = "macos") && cfg!(target_arch = "aarch64"));
 
     let (disk_total, disk_free) = disk_for_path(home);
+    let (swap_used, swap_total) = (sys.used_swap(), sys.total_swap());
+    let pressure = memory_pressure_level();
     HardwareSnapshot {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -70,6 +79,9 @@ pub fn capture(home: &Path) -> HardwareSnapshot {
         disk_free_bytes: disk_free,
         home_disk_free_bytes: disk_free,
         captured_at: now_secs(),
+        memory_pressure_level: pressure,
+        swap_used_bytes: swap_used,
+        swap_total_bytes: swap_total,
     }
 }
 
@@ -86,7 +98,28 @@ pub fn refresh(snapshot: &HardwareSnapshot, home: &Path) -> HardwareSnapshot {
     out.disk_free_bytes = disk_free;
     out.home_disk_free_bytes = disk_free;
     out.captured_at = now_secs();
+    out.swap_used_bytes = sys.used_swap();
+    out.swap_total_bytes = sys.total_swap();
+    out.memory_pressure_level = memory_pressure_level();
     out
+}
+
+/// Kernel-reported memory pressure on macOS (1 normal, 2 warning, 4 critical).
+#[cfg(target_os = "macos")]
+fn memory_pressure_level() -> Option<u8> {
+    let out = Command::new("sysctl")
+        .args(["-n", "kern.memorystatus_vm_pressure_level"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u8>().ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn memory_pressure_level() -> Option<u8> {
+    None
 }
 
 /// Available memory, with a macOS `vm_stat` fallback when sysinfo reports

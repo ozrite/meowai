@@ -541,6 +541,9 @@ mod tests {
             disk_total_bytes: 1000 * GB,
             disk_free_bytes: disk_free_gb * GB,
             home_disk_free_bytes: disk_free_gb * GB,
+            memory_pressure_level: Some(1),
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
             captured_at: 0,
         }
     }

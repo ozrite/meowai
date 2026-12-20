@@ -45,6 +45,10 @@ export interface Hardware {
   gpus: GpuInfo[];
   diskTotalBytes: number;
   diskFreeBytes: number;
+  /** macOS memory-pressure level: 1 normal, 2 warning, 4 critical. */
+  memoryPressureLevel?: number | null;
+  swapUsedBytes?: number;
+  swapTotalBytes?: number;
 }
 
 export interface InventoryStats {
