@@ -1,6 +1,6 @@
 [package]
 name = "meowai-desktop"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "MIT"
 description = "MeowAI desktop shell — native window for the local inference workbench"

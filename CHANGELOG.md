@@ -2,6 +2,17 @@
 
 All notable changes to MeowAI are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.6.1] — 2026-12-21
+
+The dictation reliability patch.
+
+### Fixed
+- **Dictation text no longer reappears after sending.** Pressing Send while the mic was listening could let the browser's asynchronous final `onresult` (or a pending MediaRecorder transcription) fire after the composer was cleared and write the old words back into the message box. Chat now tags every dictation session with a monotonic id: Send aborts recognition and invalidates the session so late results are ignored, while a manual stop still keeps the final words.
+- Starting a new chat or switching chats while dictating now stops the microphone cleanly and discards stale results.
+
+### Changed
+- Version 0.6.1 across daemon, CLI, web UI, desktop shell and installers.
+
 ## [0.6.0] — 2026-12-21
 
 The "voice in & out + every chat knob" release.

@@ -381,6 +381,8 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   const mediaChunksRef = useRef<Blob[]>([]);
   const dictBaseRef = useRef("");
   const dictFinalRef = useRef("");
+  /** Monotonic id for the active dictation session; stale callbacks are ignored. */
+  const dictSessionRef = useRef(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const speechIdRef = useRef<string | null>(null);
   const speakNowRef = useRef<((text: string, id: string) => Promise<void>) | null>(null);
@@ -1082,7 +1084,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
 
   const send = (preset?: string) => {
     if (getInflight()) return;
-    if (listening) stopDictation();
+    if (listening) stopDictation(true);
     const text = (preset ?? input).trim();
     if (!text) {
       setNotice("Type a message first.");
@@ -1127,6 +1129,10 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     const wire = [...session.messages, userMsg];
     appendMessages(session.id, [userMsg, assistantMsg]);
     setInput("");
+    setInterim("");
+    setListening(false);
+    dictBaseRef.current = "";
+    dictFinalRef.current = "";
     if (pendingFiles.length) setPendingFiles([]);
     if (pendingImages.length) setPendingImages([]);
     if (pendingVideos.length) setPendingVideos([]);
@@ -1235,6 +1241,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   };
 
   const startNewChat = () => {
+    if (listening) stopDictation(true);
     if (active && active.messages.length === 0) {
       taRef.current?.focus();
       return;
@@ -1245,6 +1252,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
 
   const selectSession = (id: string) => {
     if (renamingId) return;
+    if (listening && id !== activeId) stopDictation(true);
     setActiveSession(id);
   };
 
@@ -1381,19 +1389,37 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     speakNowRef.current = speakNow;
   }, [speakNow]);
 
-  const stopDictation = useCallback(() => {
-    try {
-      recogRef.current?.stop?.();
-    } catch {
-      /* ignore */
-    }
+  /**
+   * Stop dictation. `discard` (Send, switching chats) bumps the session id and
+   * aborts recognition so no late `onresult` / transcription can put the
+   * just-sent words back into the composer. A plain stop keeps pending final
+   * words and still transcribes a MediaRecorder clip with whisper.
+   */
+  const stopDictation = useCallback((discard = false) => {
+    if (discard) dictSessionRef.current += 1;
+    const rec = recogRef.current;
     recogRef.current = null;
     try {
-      if (mediaRecRef.current && mediaRecRef.current.state !== "inactive") mediaRecRef.current.stop();
+      if (discard) rec?.abort?.();
+      else rec?.stop?.();
+    } catch {
+      try {
+        rec?.abort?.();
+      } catch {
+        /* ignore */
+      }
+    }
+    const mr = mediaRecRef.current;
+    mediaRecRef.current = null;
+    try {
+      if (mr && mr.state !== "inactive") mr.stop();
     } catch {
       /* ignore */
     }
-    mediaRecRef.current = null;
+    if (discard) {
+      dictBaseRef.current = "";
+      dictFinalRef.current = "";
+    }
     setListening(false);
     setInterim("");
   }, []);
@@ -1401,7 +1427,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   /** Mic button: live dictation via the browser's Speech Recognition, with a MediaRecorder → local whisper fallback. */
   const toggleDictation = useCallback(async () => {
     if (listening) {
-      stopDictation();
+      stopDictation(false);
       setNotice(null);
       return;
     }
@@ -1413,6 +1439,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     dictBaseRef.current = input;
     dictFinalRef.current = "";
     setInterim("");
+    const session = ++dictSessionRef.current;
     const w = window as any;
     const SR: any = w.SpeechRecognition || w.webkitSpeechRecognition;
     if (SR) {
@@ -1423,10 +1450,12 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
         rec.interimResults = true;
         rec.maxAlternatives = 1;
         rec.onstart = () => {
+          if (dictSessionRef.current !== session) return;
           setListening(true);
           setNotice("Listening… speak now. Press the mic again to stop.");
         };
         rec.onresult = (ev: any) => {
+          if (dictSessionRef.current !== session) return;
           let fin = "";
           let inter = "";
           for (let i = ev.resultIndex; i < ev.results.length; i++) {
@@ -1444,6 +1473,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
           }, 0);
         };
         rec.onerror = (ev: any) => {
+          if (dictSessionRef.current !== session) return;
           const code = String(ev?.error || "error");
           recogRef.current = null;
           setListening(false);
@@ -1456,6 +1486,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
           );
         };
         rec.onend = () => {
+          if (dictSessionRef.current !== session) return;
           recogRef.current = null;
           setListening(false);
           setInterim("");
@@ -1486,6 +1517,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
       };
       mr.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
+        if (dictSessionRef.current !== session) return; // sent / chat switched — drop the clip
         setListening(false);
         setNotice(null);
         const blob = new Blob(mediaChunksRef.current, { type: mime || "audio/webm" });
@@ -1499,6 +1531,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
           });
           const lang = settings.dictationLang.split("-")[0];
           const res = await api.transcribe(dataUrl, lang);
+          if (dictSessionRef.current !== session) return; // superseded while transcribing
           const txt = (res.text || "").trim();
           if (!txt) {
             ctx.toast("No speech was detected in the recording.", "info");
@@ -1512,6 +1545,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             }
           }, 0);
         } catch (e) {
+          if (dictSessionRef.current !== session) return;
           ctx.toast(errText(e), "bad");
         }
       };
