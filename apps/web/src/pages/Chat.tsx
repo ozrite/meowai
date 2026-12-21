@@ -239,11 +239,16 @@ interface ChatSettings {
   autoRead: boolean;
   /** BCP-47 language for dictation. */
   dictationLang: string;
+  /** Requested context window in tokens; 0 = automatic (recommended by the engine). */
+  contextSize: number;
+  /** Schema version for migrating old saved defaults. */
+  settingsVersion?: number;
 }
 
 const DEFAULT_SETTINGS: ChatSettings = {
-  temperature: 0.7, topP: 0.95, topK: 40, repeatPenalty: 1.0, seed: -1, maxTokens: 1024, system: "",
+  temperature: 0.7, topP: 0.95, topK: 40, repeatPenalty: 1.0, seed: -1, maxTokens: 2048, system: "",
   thinking: false, agent: true, vision: true, voice: "", voiceRate: 185, autoRead: false, dictationLang: "en-US",
+  contextSize: 0, settingsVersion: 2,
 };
 
 /** One-click system prompts, like the prompt library in LM Studio / Msty. */
@@ -261,13 +266,15 @@ function loadSettings(): ChatSettings {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const p = JSON.parse(raw) as Partial<ChatSettings>;
+    // v1 saved the old 1024-token default explicitly; treat that as unset and move to the new 2048 default.
+    const legacy = p.settingsVersion !== 2;
     return {
       temperature: typeof p.temperature === "number" && p.temperature >= 0 && p.temperature <= 2 ? p.temperature : 0.7,
       topP: typeof p.topP === "number" && p.topP >= 0.05 && p.topP <= 1 ? p.topP : 0.95,
       topK: typeof p.topK === "number" && p.topK >= 0 && p.topK <= 200 ? Math.round(p.topK) : 40,
       repeatPenalty: typeof p.repeatPenalty === "number" && p.repeatPenalty >= 0.5 && p.repeatPenalty <= 2 ? p.repeatPenalty : 1.0,
       seed: typeof p.seed === "number" && Number.isFinite(p.seed) ? Math.max(-1, Math.min(2147483647, Math.round(p.seed))) : -1,
-      maxTokens: typeof p.maxTokens === "number" && p.maxTokens >= 32 && p.maxTokens <= 32768 ? Math.round(p.maxTokens) : 1024,
+      maxTokens: typeof p.maxTokens === "number" && p.maxTokens >= 32 && p.maxTokens <= 32768 ? (legacy && p.maxTokens === 1024 ? 2048 : Math.round(p.maxTokens)) : 2048,
       system: typeof p.system === "string" ? p.system.slice(0, 8000) : "",
       thinking: p.thinking === true,
       agent: p.agent !== false,
@@ -276,6 +283,8 @@ function loadSettings(): ChatSettings {
       voiceRate: typeof p.voiceRate === "number" && p.voiceRate >= 100 && p.voiceRate <= 300 ? Math.round(p.voiceRate) : 185,
       autoRead: p.autoRead === true,
       dictationLang: typeof p.dictationLang === "string" && p.dictationLang ? p.dictationLang.slice(0, 12) : "en-US",
+      contextSize: typeof p.contextSize === "number" && Number.isFinite(p.contextSize) && p.contextSize >= 0 && p.contextSize <= 1_048_576 ? Math.round(p.contextSize) : 0,
+      settingsVersion: 2,
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -386,6 +395,8 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const speechIdRef = useRef<string | null>(null);
   const speakNowRef = useRef<((text: string, id: string) => Promise<void>) | null>(null);
+  /** `<model>:<requested ctx>:<actual ctx>` last applied — prevents reload loops when the engine clamps a context. */
+  const ctxAppliedRef = useRef("");
   const [notice, setNotice] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -721,13 +732,19 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
       try {
         // Load on demand. The daemon unloads any previous model itself.
         const prevLoaded = ctx.overview?.loaded;
+        const wantCtx = cfg.contextSize > 0 ? cfg.contextSize : undefined;
         let loadedNow: LoadedInfo | null = prevLoaded && prevLoaded.groupId === targetModelId ? prevLoaded : null;
-        if (!loadedNow) {
-          setPhase("Loading model…");
+        // Reload (once per distinct request) when the user asks for a context
+        // window different from the one the model is currently running with.
+        const appliedKey = loadedNow ? `${targetModelId}:${wantCtx ?? "auto"}:${loadedNow.contextSize}` : "";
+        const ctxMismatch = !!loadedNow && !!wantCtx && loadedNow.contextSize !== wantCtx && ctxAppliedRef.current !== appliedKey;
+        if (!loadedNow || ctxMismatch) {
+          setPhase(ctxMismatch ? "Resizing context…" : "Loading model…");
           const t0 = Date.now();
-          const res = await api.load(targetModelId);
+          const res = await api.load(targetModelId, wantCtx);
           loadMs = Date.now() - t0;
           loadedNow = res.loaded ?? null;
+          if (wantCtx && loadedNow) ctxAppliedRef.current = `${targetModelId}:${wantCtx}:${loadedNow.contextSize}`;
           void ctx.refresh();
         }
         // Images / video frames need a multimodal projector (`--mmproj`) on the
@@ -943,7 +960,11 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             model: metaName,
           }));
         } else {
-          const msg = errText(e);
+          let msg = errText(e);
+          if (/exceed\w*\b.{0,60}\bcontext|context\s+(size|window|length)/i.test(msg)) {
+            const actual = ctx.overview?.loaded?.contextSize;
+            msg = `This conversation is larger than the model's context window${actual ? ` (${actual.toLocaleString()} tokens)` : ""}. Raise “Context window” in Chat settings (for example 32,768 or 65,536) or start a new chat — MeowAI will reload the model with the bigger window.`;
+          }
           patchMessage(sid, assistantId, (m) => ({
             ...m,
             ...snapshot(false),
@@ -2381,19 +2402,38 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                   <span className="tiny muted">Lower is focused and predictable; higher is more creative.</span>
                 </label>
                 <label className="field small">
+                  Context window
+                  <select
+                    className="input sm"
+                    value={settings.contextSize}
+                    onChange={(e) => setSettings((s) => ({ ...s, contextSize: Number(e.target.value) }))}
+                    aria-label="Context window"
+                  >
+                    <option value={0}>Auto — largest safe window for this machine</option>
+                    <option value={8192}>8,192 tokens</option>
+                    <option value={16384}>16,384 tokens</option>
+                    <option value={32768}>32,768 tokens</option>
+                    <option value={65536}>65,536 tokens</option>
+                    <option value={131072}>131,072 tokens</option>
+                  </select>
+                  <span className="tiny muted">
+                    Total prompt + reply room. Auto picks 32,768 on 16 GB, 65,536 on 24–48 GB and 131,072 on 48 GB+; the engine caps requests to what fits memory. Changing it reloads the model on your next message.
+                  </span>
+                </label>
+                <label className="field small">
                   Max reply tokens
                   <select
                     className="input sm"
                     value={settings.maxTokens}
                     onChange={(e) => setSettings((s) => ({ ...s, maxTokens: Number(e.target.value) }))}
                   >
-                    {[256, 512, 1024, 2048, 4096].map((n) => (
+                    {[512, 1024, 2048, 4096, 8192, 16384].map((n) => (
                       <option key={n} value={n}>
-                        {n} tokens
+                        {n.toLocaleString()} tokens
                       </option>
                     ))}
                   </select>
-                  <span className="tiny muted">Caps each reply so a rambling model never hangs the chat.</span>
+                  <span className="tiny muted">Caps each reply so a rambling model never hangs the chat (default 2,048).</span>
                 </label>
                 <label className="field small">
                   System prompt

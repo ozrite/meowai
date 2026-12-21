@@ -2,6 +2,23 @@
 
 All notable changes to MeowAI are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] — 2026-12-21
+
+The "big context on 16 GB" release.
+
+### Fixed
+- **Qwen4 (and every Stream Engine MoE) was limited to an 8,192-token context window on 16 GB machines**, so any sizeable prompt failed with `request (N tokens) exceeds the available context size (8192 tokens)`. The Stream Engine now auto-selects **32,768 tokens under 24 GB**, **65,536 tokens on 24–48 GB** and **131,072 tokens on 48 GB+** — still KV-capped for the machine and model. On a 16 GB M3, Qwen4-35B-A3B IQ2_XXS loads with **32,768 tokens** (verified: a 4,978-token prompt answered at 123.6 tok/s prompt eval, single-token reply in 40.6 s). Explicit requests above the KV budget are clamped honestly (65,536 → 50,972 on 16 GB).
+- Changing **Context window** in Chat settings reloads the model with the new window (phase “Resizing context…”), with reload-loop protection when the engine clamps a request.
+- Context-overflow errors now explain how to fix it (raise Context window or start a new chat) instead of a raw engine message.
+
+### Added
+- **Context window selector** in Chat settings: Auto (largest safe window for this machine) or 8,192 / 16,384 / 32,768 / 65,536 / 131,072 tokens — persisted in the browser.
+- **Max reply tokens** default raised from 1,024 → **2,048**; options now 512 … 16,384. Saved settings still holding the old 1,024 default are migrated automatically.
+- Model Hub fit line tells you when the Stream Engine auto-enlarges context (32,768 on 16 GB machines).
+
+### Changed
+- Version 0.7.0 across daemon, CLI, web UI, desktop shell, installers and landing page.
+
 ## [0.6.1] — 2026-12-21
 
 The dictation reliability patch.

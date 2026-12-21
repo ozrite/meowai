@@ -395,7 +395,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
 
                   {m.fit.tier !== "great" && m.ready ? (
                     <p className="tiny muted" style={{ margin: "6px 0 0" }} title={m.fit.detail}>
-                      Fit plan: {m.fit.headline} · suggested context {m.fit.recommendedContext.toLocaleString()} tokens
+                      Fit plan: {m.fit.headline} · baseline context {m.fit.recommendedContext.toLocaleString()} tokens{m.fit.isMoe && m.fit.tier === "offload" ? " · Stream Engine auto-enlarges (32,768 on 16 GB)" : ""}
                     </p>
                   ) : null}
 

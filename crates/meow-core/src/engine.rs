@@ -376,34 +376,52 @@ impl Engine {
         // Compute a fresh fit against live free memory before choosing args.
         let hw = hardware::capture(&cfg.home);
         let fit = hub::compute_group_fit_precise(cfg, &arts, &hw, cfg.reserve_ram_mib);
+        let has_gpu = hw.gpus.iter().any(|g| g.backend != "cpu");
+        let threads = hw.logical_cores.clamp(1, 32);
+        let gguf_info = gguf::parse_file(&primary_path).ok();
+        let model_max_ctx = gguf_info
+            .as_ref()
+            .and_then(|g| g.context_length)
+            .filter(|&c| c >= 512)
+            .unwrap_or(131_072)
+            .clamp(512, 1_048_576);
         let requested_ctx = ctx_override
             .map(|c| c.clamp(256, 1_048_576))
             .unwrap_or(fit.recommended_context)
             .max(256);
-        // Never let an arbitrarily tall context silently blow the budget: if the
-        // user asks for more than fit recommends, allow up to 2x before clamping.
+        // Context window. When the user asks for a specific size:
+        //  * Stream Engine (oversized sparse MoE on GPU): allow up to the model's
+        //    trained context — the Stream plan caps it by the quantized-KV memory
+        //    budget, so a big window never silently blows RAM.
+        //  * Standard llama.cpp path: allow at least 2x fit's suggestion (floor
+        //    65,536) up to the model max; `--fit` still trims if memory is tight.
+        let stream_candidate = fit.is_moe && fit.tier == FitTier::Offload && has_gpu;
         let ctx = if ctx_override.is_some() {
-            requested_ctx.min(fit.recommended_context.saturating_mul(2).max(32768))
+            let cap = if stream_candidate {
+                model_max_ctx
+            } else {
+                fit.recommended_context
+                    .saturating_mul(2)
+                    .max(65_536)
+                    .min(model_max_ctx)
+            };
+            requested_ctx.min(cap)
         } else {
-            requested_ctx
+            requested_ctx.min(model_max_ctx)
         };
 
         // Replace any resident model first (one model at a time).
         self.unload_locked(st).await;
 
-        let has_gpu = hw.gpus.iter().any(|g| g.backend != "cpu");
-        let threads = hw.logical_cores.clamp(1, 32);
-
         // Sparse MoE models that do not fit in memory get one guarded attempt
         // with the MeowAI Stream Engine first: hot experts in a GPU-accessible
         // MoE cache, cold experts + Engram tables streamed from SSD with
         // direct I/O. The standard llama.cpp profile stays as the fallback.
-        let caps = if fit.is_moe && fit.tier == FitTier::Offload && has_gpu {
+        let caps = if stream_candidate {
             stream::probe_runtime(&llama).await
         } else {
             stream::RuntimeCaps::default()
         };
-        let gguf_info = gguf::parse_file(&primary_path).ok();
         let plan_input = stream::PlanInput {
             group_id: group_id.to_string(),
             model_path: primary_path.display().to_string(),

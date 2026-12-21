@@ -41,7 +41,7 @@ Disable with `MEOWAI_STREAM=off` (or `0/false/no`).
 | `--gpu-layers 99 --fit off --flash-attn on` | on | All non-expert layers on Metal, explicit manual plan (no fit governor guesswork) |
 | `--batch-size 1024 --ubatch-size 512` | on | Keeps compute buffers small under tight unified memory |
 | `--moe-cache-prefetch` | added only if the runtime supports it | Uses upstream next-expert prefetch when available (llama.cpp PR #35007 in newer builds) |
-| context | 8 192 tokens under 24 GB, 16 384 under 48 GB, 32 768 above; capped by model training context, KV budget (`usable / 6`) and any explicit request | Honest default for streamed MoE |
+| context | **32 768 tokens under 24 GB**, **65 536 on 24–48 GB**, **131 072 above 48 GB** (v0.7.0+); capped by the model training context, KV budget (`usable / 6`) and any explicit request (`POST /api/models/load {contextSize}` — e.g. 65 536 clamps to ≈50 972 on 16 GB) | Big enough for real prompts on 16 GB machines |
 
 Tuning overrides (environment variables read at load time):
 

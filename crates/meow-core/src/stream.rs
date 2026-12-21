@@ -256,12 +256,16 @@ fn stream_spec(i: &PlanInput, port: u16) -> Option<LaunchSpec> {
     } else {
         32_768
     };
+    // Default context window by machine class. The KV cache is quantized and
+    // the Stream plan caps the final value by the KV memory budget below, so
+    // these defaults stay big enough for real work (long chats, docs, code)
+    // instead of starving the model at 8K.
     let default_cap: u32 = if i.total_ram_bytes >= 48 * GIB {
-        32_768
+        131_072
     } else if i.total_ram_bytes >= 24 * GIB {
-        16_384
+        65_536
     } else {
-        8192
+        32_768
     };
     let desired = i
         .context_override
@@ -420,7 +424,7 @@ mod tests {
         let s = &specs[0];
         assert_eq!(s.mode, EngineMode::Stream);
         assert!(s.streaming);
-        assert_eq!(s.context_size, 8192);
+        assert_eq!(s.context_size, 32_768);
         // 16 GiB - 2 GiB reserve = 14 GiB usable; /3 = ~4778 MiB cache.
         assert_eq!(s.cache_mib, Some(4778));
         for (k, v) in [
@@ -433,7 +437,7 @@ mod tests {
             ("--moe-cache-cpu-share", "0"),
             ("--cache-type-k", "q4_0"),
             ("--cache-type-v", "q4_0"),
-            ("--ctx-size", "8192"),
+            ("--ctx-size", "32768"),
             ("--batch-size", "1024"),
             ("--ubatch-size", "512"),
             ("--override-tensor", "per_layer_token_embd=CPU"),
@@ -499,6 +503,15 @@ mod tests {
     }
 
     #[test]
+    fn mid_range_machines_get_64k_context() {
+        let mut i = base();
+        i.total_ram_bytes = 32 * GIB;
+        let s = &plan_launch(&i, 18999)[0];
+        assert_eq!(s.context_size, 65_536);
+        assert!(s.has_arg_pair("--ctx-size", "65536"));
+    }
+
+    #[test]
     fn larger_machines_use_q8_kv_and_bigger_context() {
         let mut i = base();
         i.total_ram_bytes = 48 * GIB;
@@ -507,18 +520,31 @@ mod tests {
         let s = &specs[0];
         assert!(s.has_arg_pair("--cache-type-k", "q8_0"));
         assert!(s.has_arg_pair("--cache-type-v", "q8_0"));
-        assert_eq!(s.context_size, 32_768);
+        assert_eq!(s.context_size, 131_072);
         assert_eq!(s.cache_mib, Some(6144)); // capped
     }
 
     #[test]
     fn kv_budget_caps_context_on_tight_memory() {
         let mut i = base();
-        i.kv_bytes_per_token = 1024 * 1024; // heavy KV: 0.6 MiB FP16 per token per layer-sum
+        i.kv_bytes_per_token = 1024 * 1024; // heavy KV: 0.3 MiB q4_0 per token
         let s = &plan_launch(&i, 18999)[0];
-        // usable 14 GiB / 6 = 2.5 GiB KV budget; per token 0.3 MiB -> ~7963
-        // tokens, strictly below the 8192 default but above the 2048 floor.
-        assert!(s.context_size < 8192 && s.context_size > 2048, "ctx {}", s.context_size);
+        // usable 14 GiB / 6 = 2.5 GiB KV budget; per token 0.3 MiB -> ~7964
+        // tokens, strictly below the 32768 default but above the 2048 floor.
+        assert!(s.context_size < 32_768 && s.context_size > 2048, "ctx {}", s.context_size);
+    }
+
+    #[test]
+    fn explicit_context_override_is_capped_by_kv_budget() {
+        let mut i = base();
+        i.context_override = Some(65_536);
+        let s = &plan_launch(&i, 18999)[0];
+        // Qwen4-class KV (64 KiB/token FP16 * 0.30 q4_0 = ~19.2 KiB/token):
+        // 14 GiB / 6 KV budget easily holds 65,536 tokens, so the override wins.
+        assert_eq!(s.context_size, 65_536);
+        i.context_override = Some(1_000_000);
+        let s = &plan_launch(&i, 18999)[0];
+        assert!(s.context_size <= 1_000_000 && s.context_size >= 65_536, "ctx {}", s.context_size);
     }
 
     #[test]
