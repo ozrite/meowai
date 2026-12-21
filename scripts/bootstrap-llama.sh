@@ -44,6 +44,13 @@ if [ -z "${MEOWAI_LLAMA_ASSET:-}" ] && [ -z "${MEOWAI_LLAMA_ARCHIVE:-}" ] && [ -
     Darwin-x86_64) MEOWAI_LLAMA_ASSET="llama-${BUILD}-bin-macos-x64.tar.gz" ;;
     Linux-x86_64)  MEOWAI_LLAMA_ASSET="llama-${BUILD}-bin-ubuntu-x64.tar.gz" ;;
     Linux-aarch64|Linux-arm64) MEOWAI_LLAMA_ASSET="llama-${BUILD}-bin-ubuntu-arm64.tar.gz" ;;
+    MINGW*|MSYS*|CYGWIN*)
+      case "$uname_m" in
+        x86_64|amd64) MEOWAI_LLAMA_ASSET="llama-${BUILD}-bin-win-cpu-x64.zip" ;;
+        aarch64|arm64) MEOWAI_LLAMA_ASSET="llama-${BUILD}-bin-win-cpu-arm64.zip" ;;
+        *) fail "no prebuilt Windows runtime mapping for $uname_m. Set MEOWAI_LLAMA_ARCHIVE=/path/to/llama.zip." ;;
+      esac
+      ;;
     *)
       fail "no prebuilt runtime mapping for $uname_s $uname_m. Set MEOWAI_LLAMA_ARCHIVE=/path/to/llama.tar.gz or MEOWAI_LLAMA_SERVER=/path/to/llama-server."
       ;;
@@ -80,11 +87,23 @@ else
       Darwin-x86_64) MEOWAI_LLAMA_ASSET="llama-${BUILD}-bin-macos-x64.tar.gz" ;;
       Linux-x86_64)  MEOWAI_LLAMA_ASSET="llama-${BUILD}-bin-ubuntu-x64.tar.gz" ;;
       Linux-aarch64|Linux-arm64) MEOWAI_LLAMA_ASSET="llama-${BUILD}-bin-ubuntu-arm64.tar.gz" ;;
+      MINGW*|MSYS*|CYGWIN*) MEOWAI_LLAMA_ASSET="llama-${BUILD}-bin-win-cpu-x64.zip" ;;
     esac
   fi
   URL="${MEOWAI_LLAMA_MIRROR:-https://github.com/ggml-org/llama.cpp/releases/download/${BUILD}}/${MEOWAI_LLAMA_ASSET}"
   ARCHIVE="$HOME_DIR/downloads/llama-runtime.tar.gz"
   FROM_LOCAL=0
+fi
+
+# Zip archives come from Windows release assets; tar.gz from everything else.
+FORMAT="tar.gz"
+case "$ARCHIVE" in *.zip) FORMAT="zip" ;; esac
+if [ "$FROM_LOCAL" -eq 0 ]; then
+  case "$URL" in *.zip)
+    FORMAT="zip"
+    ARCHIVE="$HOME_DIR/downloads/llama-runtime.zip"
+    ;;
+  esac
 fi
 
 say "Installing llama.cpp ${BUILD} into $DEST"
@@ -103,19 +122,26 @@ cleanup() { rm -rf "$STAGE"; }
 trap cleanup EXIT
 
 say "Extracting archive"
-tar -xzf "$ARCHIVE" -C "$STAGE"
+if [ "$FORMAT" = "zip" ]; then
+  command -v unzip >/dev/null 2>&1 || fail "zip archive needs unzip (or pass a .tar.gz release asset via MEOWAI_LLAMA_ASSET)."
+  unzip -q -o "$ARCHIVE" -d "$STAGE"
+else
+  tar -xzf "$ARCHIVE" -C "$STAGE"
+fi
 
 # Release archives wrap everything in a single top-level folder; flatten it.
 inner="$STAGE"
 if [ "$(find "$STAGE" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" = "1" ] && [ -z "$(find "$STAGE" -mindepth 1 -maxdepth 1 -type f | head -1)" ]; then
   inner="$(find "$STAGE" -mindepth 1 -maxdepth 1 -type d | head -1)"
 fi
-[ -x "$inner/llama-server" ] || fail "archive did not contain an executable llama-server"
+if [ ! -f "$inner/llama-server" ] && [ ! -f "$inner/llama-server.exe" ]; then
+  fail "archive did not contain llama-server"
+fi
 
 # Remove stale runtime files, then copy the new tree into place atomically-ish.
 rm -rf "$DEST"
 mv "$inner" "$DEST"
-find "$DEST" -type f \( -name 'llama-server' -o -name '*.dylib' \) -exec chmod +x {} + 2>/dev/null || true
+find "$DEST" -type f \( -name 'llama-server*' -o -name '*.dylib' -o -name '*.so*' -o -name '*.dll' \) -exec chmod +x {} + 2>/dev/null || true
 
 if [ "$FROM_LOCAL" -eq 0 ] && [ -f "$ARCHIVE" ]; then
   rm -f "$ARCHIVE"

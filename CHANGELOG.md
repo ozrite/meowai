@@ -2,6 +2,29 @@
 
 All notable changes to MeowAI are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] — 2026-12-21
+
+The "bring your own documents + runs everywhere" release.
+
+### Added
+- **Local document attachments in Chat.** Attach plain text, Markdown, code, CSV/TSV, JSON/JSONL,
+  YAML/TOML, logs, HTML/CSS, configuration and subtitle files (up to 6 files, 4 MB each) to any
+  message with the new **Attach** button in the composer.
+  - Files are read in the browser; large files are trimmed (80k characters per file, 160k per
+    message) and long documents get **on-device keyword retrieval** — only the most relevant
+    excerpts are sent to your local model (latest turn up to 12k characters, earlier turns 2.5k).
+  - Attachment chips show in the composer (remove before sending) and on the sent message; export
+    to Markdown lists them. Nothing is uploaded anywhere: the text goes only to your local
+    `llama-server` as part of the prompt.
+- **Universal / cross-platform groundwork**: new [`docs/platforms.md`](docs/platforms.md) support
+  matrix and per-OS build steps (macOS verified; Linux/Windows from source, CI template runs the
+  test suite on Ubuntu, macOS and Windows); `scripts/bootstrap-llama.sh` now maps Windows
+  x64/arm64 CPU runtime assets (`llama-<build>-bin-win-cpu-*.zip`) and extracts `.zip` archives.
+- Landing page: new "Chat with your documents, locally" feature card and platform notes.
+
+### Changed
+- Version 0.4.0 across daemon, CLI, web UI, desktop shell, installers and landing page.
+
 ## [0.3.0] — 2026-12-21
 
 The "faster by design" release: lossless speculative decoding built into every load path, verified on 16 GB hardware.
@@ -67,6 +90,7 @@ First public release.
 - **CLI (`meowai`) & desktop app** — setup/start/stop/models/install/search/presets/ask/keys/doctor/repair/backup/update/uninstall; Tauri v2 macOS app bundling `meowd`, the web UI and llama.cpp b13515 runtime (DMG).
 - **Landing page & docs** — https://ozrite.github.io/meowai/ and `docs/` (architecture, API, agent tools, Stream Engine, extending, roadmap).
 
+[0.4.0]: https://github.com/ozrite/meowai/releases/tag/v0.4.0
 [0.3.0]: https://github.com/ozrite/meowai/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ozrite/meowai/releases/tag/v0.2.0
 [0.1.0]: https://github.com/ozrite/meowai/releases/tag/v0.1.0

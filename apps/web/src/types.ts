@@ -407,6 +407,15 @@ export interface ToolCallResponse {
   error?: string;
 }
 
+export interface ChatFile {
+  name: string;
+  /** Original size in bytes (may exceed the stored text when truncated). */
+  size: number;
+  /** UTF-8 text kept in this browser and sent only to your local model. */
+  text: string;
+  truncated?: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -419,6 +428,8 @@ export interface ChatMessage {
   error?: string;
   model?: string;
   createdAt: number;
+  /** Local documents attached to a user message (text/Markdown/code/CSV/JSON). */
+  files?: ChatFile[];
   stats?: {
     promptTokens?: number;
     completionTokens?: number;

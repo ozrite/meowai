@@ -4,7 +4,7 @@ import type { AppCtx } from "../App";
 import { CatLogo, Icon } from "../components/Icons";
 import { ConfirmDialog, FitPill, ProgressBar } from "../components/Ui";
 import { Markdown } from "../components/Markdown";
-import type { ChatMessage, ChatSession, ChatToolCall, LoadedInfo, ModelGroupView, ToolInfo } from "../types";
+import type { ChatFile, ChatMessage, ChatSession, ChatToolCall, LoadedInfo, ModelGroupView, ToolInfo } from "../types";
 import {
   appendMessages,
   createSession,
@@ -24,6 +24,13 @@ import { errText } from "./Models";
 
 const MODEL_KEY = "meowai.selectedModel";
 const SETTINGS_KEY = "meowai.chatSettings";
+// Local document attachments (kept in this browser; only sent to the local model).
+const MAX_ATTACH_FILES = 6;
+const MAX_ATTACH_CHARS = 80_000;
+const ATTACH_TOTAL_CHARS = 160_000;
+const MAX_ATTACH_BYTES = 4 * 1024 * 1024;
+const ATTACH_EXT =
+  /\.(txt|md|markdown|csv|tsv|json|jsonl|yaml|yml|toml|log|xml|html|htm|css|js|jsx|ts|tsx|py|rs|go|java|c|h|cpp|hpp|cs|rb|php|sh|bash|zsh|sql|ini|cfg|conf|tex|srt|vtt|env)$/i;
 
 interface ChatSettings {
   temperature: number;
@@ -147,6 +154,8 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   /** Enabled tools from the daemon: built-in internet/browser/computer + MCP. */
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [input, setInput] = useState("");
+  const [pendingFiles, setPendingFiles] = useState<ChatFile[]>([]);
+  const [readingFiles, setReadingFiles] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -156,6 +165,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   const menuWrapRef = useRef<HTMLDivElement>(null);
   const settingsWrapRef = useRef<HTMLDivElement>(null);
   const renameRef = useRef<HTMLInputElement>(null);
@@ -656,6 +666,51 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     [ctx, models, tools],
   );
 
+  const addFiles = async (list: FileList | File[]) => {
+    const incoming = Array.from(list);
+    if (!incoming.length) return;
+    setReadingFiles(true);
+    const next = [...pendingFiles];
+    let skipped = 0;
+    let trimmed = 0;
+    for (const f of incoming) {
+      if (next.length >= MAX_ATTACH_FILES || f.size > MAX_ATTACH_BYTES || (!ATTACH_EXT.test(f.name) && !f.type.startsWith("text/"))) {
+        skipped++;
+        continue;
+      }
+      try {
+        let text = await f.text();
+        if (!text.trim() || text.includes("\u0000")) {
+          skipped++;
+          continue;
+        }
+        let wasTrimmed = false;
+        if (text.length > MAX_ATTACH_CHARS) {
+          text = text.slice(0, MAX_ATTACH_CHARS);
+          wasTrimmed = true;
+        }
+        const used = next.reduce((n, x) => n + x.text.length, 0);
+        if (used + text.length > ATTACH_TOTAL_CHARS) {
+          text = text.slice(0, Math.max(0, ATTACH_TOTAL_CHARS - used));
+          wasTrimmed = true;
+        }
+        if (!text) {
+          skipped++;
+          continue;
+        }
+        if (wasTrimmed) trimmed++;
+        next.push({ name: f.name, size: f.size, text, truncated: wasTrimmed });
+      } catch {
+        skipped++;
+      }
+    }
+    setPendingFiles(next);
+    setReadingFiles(false);
+    if (fileRef.current) fileRef.current.value = "";
+    if (skipped) ctx.toast(`Skipped ${skipped} file${skipped === 1 ? "" : "s"} — attach up to ${MAX_ATTACH_FILES} text, Markdown, code, CSV or JSON files under 4 MB.`, "info");
+    if (trimmed) ctx.toast(`${trimmed} file${trimmed === 1 ? " was" : "s were"} trimmed to stay in this browser — long files still get their most relevant passages.`, "info");
+  };
+
   const send = (preset?: string) => {
     if (getInflight()) return;
     const text = (preset ?? input).trim();
@@ -681,7 +736,13 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     if (session.messages.length === 0) renameSession(session.id, titleFrom(text));
 
     const now = Date.now();
-    const userMsg: ChatMessage = { id: `u_${now}_${Math.random().toString(36).slice(2, 7)}`, role: "user", content: text, createdAt: now };
+    const userMsg: ChatMessage = {
+      id: `u_${now}_${Math.random().toString(36).slice(2, 7)}`,
+      role: "user",
+      content: text,
+      createdAt: now,
+      ...(pendingFiles.length ? { files: pendingFiles } : {}),
+    };
     const assistantId = `a_${now}_${Math.random().toString(36).slice(2, 7)}`;
     const assistantMsg: ChatMessage = {
       id: assistantId,
@@ -694,6 +755,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     const wire = [...session.messages, userMsg];
     appendMessages(session.id, [userMsg, assistantMsg]);
     setInput("");
+    if (pendingFiles.length) setPendingFiles([]);
     if (taRef.current) taRef.current.style.height = "auto";
     void runCompletion(session.id, assistantId, wire, modelId, settings);
     window.setTimeout(() => taRef.current?.focus(), 0);
@@ -765,6 +827,8 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     for (const m of s.messages) {
       if (m.role === "user") {
         lines.push("## You", "", m.content, "");
+        for (const f of m.files ?? []) lines.push(`- Attached: \`${f.name}\` (${formatBytes(f.size)}${f.truncated ? ", trimmed" : ""})`);
+        if (m.files?.length) lines.push("");
       } else {
         lines.push(`## MeowAI${m.model ? ` · ${m.model}` : ""}`, "");
         for (const tc of m.toolCalls ?? []) {
@@ -1015,7 +1079,18 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             </div>
           ) : (
             <div className="user-col">
-              <div className="bubble">{m.content}</div>
+              <div className="bubble">
+                {m.content}
+                {m.files?.length ? (
+                  <div className="attach-list">
+                    {m.files.map((f, i) => (
+                      <span className="attach-chip static" key={i} title={`${f.name} · ${formatBytes(f.size)}${f.truncated ? " · trimmed" : ""}`}>
+                        <Icon name="file" size={11} /> <span className="ellipsis">{f.name}</span> <em>{formatBytes(f.size)}</em>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
               {!busy && !editingMsg ? (
                 <div className="msg-actions user-actions">
                   <button
@@ -1249,6 +1324,27 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             </div>
           ) : null}
           <div className="composer">
+            {pendingFiles.length || readingFiles ? (
+              <div className="attach-row" aria-label="Attached files">
+                {pendingFiles.map((f, i) => (
+                  <span className="attach-chip" key={`${f.name}-${i}`} title={`${f.name} · ${formatBytes(f.size)} · stays in this browser until sent to your local model`}>
+                    <Icon name="file" size={11} /> <span className="ellipsis">{f.name}</span> <em>{formatBytes(f.size)}</em>
+                    <button
+                      className="attach-x"
+                      aria-label={`Remove ${f.name}`}
+                      onClick={() => setPendingFiles((xs) => xs.filter((_, j) => j !== i))}
+                    >
+                      <Icon name="x" size={10} />
+                    </button>
+                  </span>
+                ))}
+                {readingFiles ? (
+                  <span className="attach-chip">
+                    <span className="spin"><Icon name="refresh" size={11} /></span> Reading…
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
             <textarea
               ref={taRef}
               value={input}
@@ -1413,6 +1509,27 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             </button>
           </div>
         </div>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  multiple
+                  style={{ display: "none" }}
+                  accept=".txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.log,.xml,.html,.htm,.css,.js,.jsx,.ts,.tsx,.py,.rs,.go,.java,.c,.h,.cpp,.hpp,.cs,.rb,.php,.sh,.bash,.zsh,.sql,.ini,.cfg,.conf,.tex,.srt,.vtt,.env,text/*"
+                  onChange={(e) => {
+                    if (e.target.files?.length) void addFiles(e.target.files);
+                  }}
+                  tabIndex={-1}
+                  aria-hidden="true"
+                />
+                <button
+                  className="tool-pill"
+                  onClick={() => fileRef.current?.click()}
+                  title={`Attach text, Markdown, code, CSV or JSON files — they stay local and are only sent to your local model (up to ${MAX_ATTACH_FILES}, 4 MB each)`}
+                >
+                  <Icon name="paperclip" size={14} />
+                  Attach
+                  {pendingFiles.length ? <span className="tool-pill-state">{pendingFiles.length}</span> : null}
+                </button>
                 <div className="composer-pop-wrap" ref={settingsWrapRef}>
                   <button
                     className={cx("tool-pill", settings.thinking && "on")}

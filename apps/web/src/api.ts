@@ -1,5 +1,5 @@
 import type {
-  Artifact, Bootstrap, ChatMessage, DoctorReport, Extension, HubModelDetail, HubPreset,
+  Artifact, Bootstrap, ChatFile, ChatMessage, DoctorReport, Extension, HubModelDetail, HubPreset,
   HubSearchResponse, Inventory, ModelGroupView, Overview, PublicKey, Settings, ToolCallResponse, ToolInfo,
 } from './types';
 
@@ -171,6 +171,87 @@ export interface StreamOptions {
   extraMessages?: unknown[];
 }
 
+const RETRIEVAL_STOPWORDS = new Set([
+  'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'any', 'can', 'had', 'her', 'was', 'one', 'our', 'out', 'has',
+  'his', 'how', 'its', 'may', 'new', 'now', 'old', 'see', 'two', 'way', 'who', 'did', 'get', 'let', 'put', 'say', 'she',
+  'too', 'use', 'with', 'this', 'that', 'from', 'they', 'what', 'when', 'where', 'which', 'while', 'about', 'above', 'after',
+  'again', 'also', 'been', 'before', 'being', 'below', 'between', 'both', 'could', 'does', 'doing', 'down', 'during', 'each',
+  'few', 'further', 'have', 'having', 'here', 'into', 'just', 'more', 'most', 'only', 'other', 'over', 'same', 'should',
+  'some', 'such', 'than', 'their', 'them', 'then', 'there', 'these', 'those', 'through', 'under', 'until', 'very', 'were',
+  'will', 'would', 'your', 'please', 'tell', 'file', 'attached', 'document', 'text', 'according', 'using', 'based',
+]);
+
+function splitChunks(text: string, size = 900): string[] {
+  const chunks: string[] = [];
+  const clean = text.replace(/\r\n/g, '\n');
+  if (clean.length <= size) return [clean];
+  let start = 0;
+  while (start < clean.length) {
+    let end = Math.min(clean.length, start + size);
+    if (end < clean.length) {
+      // Prefer a paragraph or sentence boundary near the target size.
+      const slice = clean.slice(start, end);
+      const br = Math.max(slice.lastIndexOf('\n\n'), slice.lastIndexOf('\n'), slice.lastIndexOf('. '));
+      if (br > size * 0.55) end = start + br + 1;
+    }
+    chunks.push(clean.slice(start, end));
+    start = end;
+    if (start >= clean.length) break;
+  }
+  return chunks;
+}
+
+/** Pick the most relevant passages for the user's question when a file won't fit in the budget. */
+export function relevantExcerpt(text: string, query: string, budget: number): { text: string; clipped: boolean } {
+  const clean = text.replace(/\r\n/g, '\n');
+  if (clean.length <= budget) return { text: clean, clipped: false };
+  const chunks = splitChunks(clean);
+  const terms = [...new Set((query.toLowerCase().match(/[a-z0-9_]{3,}/g) ?? []).filter((w) => !RETRIEVAL_STOPWORDS.has(w)))];
+  const scored = chunks.map((c, i) => {
+    const low = c.toLowerCase();
+    let score = 0;
+    for (const t of terms) {
+      let at = low.indexOf(t);
+      while (at >= 0) {
+        score += 1;
+        at = low.indexOf(t, at + t.length);
+      }
+    }
+    return { i, len: c.length, score };
+  });
+  const picked = new Set<number>();
+  let used = 0;
+  // Keyword hits first (highest density wins; ties keep earlier text).
+  for (const s of [...scored].sort((a, b) => b.score - a.score || a.i - b.i)) {
+    if (s.score <= 0) break;
+    if (used + s.len > budget) continue;
+    picked.add(s.i);
+    used += s.len;
+    if (used >= budget * 0.92) break;
+  }
+  // No keyword hit (e.g. "summarise this") or leftover room: take the opening chunks.
+  for (const s of scored) {
+    if (used + s.len > budget) continue;
+    picked.add(s.i);
+    used += s.len;
+  }
+  const ordered = [...picked].sort((a, b) => a - b).map((i) => chunks[i]);
+  return { text: ordered.join('\n…\n'), clipped: true };
+}
+
+/** Append local file contents to a user message; the latest turn gets a bigger context budget. */
+function userContentWithFiles(m: ChatMessage, budget: number): string {
+  const files: ChatFile[] = m.files ?? [];
+  if (!files.length) return m.content;
+  const perFile = Math.max(1400, Math.floor(budget / files.length));
+  const blocks = files.map((f) => {
+    const ex = relevantExcerpt(f.text, m.content, perFile);
+    const notes = [f.truncated ? 'trimmed on attach' : '', ex.clipped ? 'most relevant excerpts' : ''].filter(Boolean).join(', ');
+    return `\n--- attached file: ${f.name} (${f.size} bytes${notes ? `; ${notes}` : ''}) ---\n${ex.text}`;
+  });
+  return `${m.content}\n\n[The user attached these local files from their computer. Use them when relevant and cite them by name.]\n${blocks.join('\n')}`;
+}
+
 /**
  * Streams an OpenAI-compatible chat completion. Parses both `reasoning_content`
  * and `reasoning` (llama.cpp / DeepSeek-style) fields, plus tool call deltas.
@@ -215,7 +296,15 @@ export async function streamChat(
       built.push({ role: 'assistant', content: m.content });
       continue;
     }
-    built.push({ role: m.role, content: m.content });
+    if (m.role === 'user') {
+      const latest = m === messages[messages.length - 1];
+      built.push({
+        role: 'user',
+        content: m.files?.length ? userContentWithFiles(m, latest ? 12000 : 2500) : m.content,
+      });
+    } else {
+      built.push({ role: m.role, content: m.content });
+    }
   }
   const wire: Record<string, unknown>[] = built;
   const system = options.system?.trim();

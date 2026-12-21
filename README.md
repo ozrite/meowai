@@ -38,7 +38,7 @@ MeowAI is a complete local inference studio — think *LM Studio / Unsloth Studi
 
 Created and maintained by **[Asad Rashid (@ozrite)](https://github.com/ozrite)** · MIT licensed · no telemetry · no paywall.
 
-> **Status: v0.3.0.** Machine-aware Hub search, prompt presets, edit-and-resend, chat duplicate/export, KV cache reuse, lossless speculative decoding (MTP/DFlash draft heads + n-gram), Stream Engine, Fit Engine, parallel resumable downloads, API gateway, agent tools, MCP, web UI and the packaged desktop app are implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
+> **Status: v0.4.0.** Local document attachments in Chat (text/Markdown/code/CSV/JSON with on-device excerpt retrieval), machine-aware Hub search, prompt presets, edit-and-resend, chat duplicate/export, KV cache reuse, lossless speculative decoding (MTP/DFlash draft heads + n-gram), Stream Engine, Fit Engine, parallel resumable downloads, API gateway, agent tools, MCP, web UI and the packaged desktop app are implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
 
 ---
 
@@ -253,6 +253,8 @@ flowchart LR
 - **Request flow** — an authorized `/v1/*` call resolves the model, loads it on demand (unloading any previous model), rewrites the request to the canonical model id, and streams the response back chunk-by-chunk. Idle models auto-unload (900 s) so memory stays free for your other apps.
 - **Why Rust + llama.cpp** — Rust gives fast, small, safe binaries and a single static-ish download; llama.cpp is the universal open-source GGUF runtime (Metal / CUDA / Vulkan / ROCm / CPU). MeowAI adds orchestration, fit intelligence, streaming strategy, the hub, the ledger, the API layer, the agent loop and the UI.
 - **Desktop shell** — `apps/desktop` is a small Tauri v2 wrapper around the same UI + `meowd`; the public release intentionally keeps the standard OS webview so the bundle stays small.
+
+Platforms: [`docs/platforms.md`](docs/platforms.md) (macOS verified; Linux/Windows build from source). Promotion playbook: [`docs/promotion.md`](docs/promotion.md).
 
 More: [`CHANGELOG.md`](CHANGELOG.md) · [`docs/architecture.md`](docs/architecture.md) · [`docs/stream-engine.md`](docs/stream-engine.md) · [`docs/api.md`](docs/api.md) · [`docs/agent-tools.md`](docs/agent-tools.md) · [`docs/extending.md`](docs/extending.md) · [`docs/roadmap.md`](docs/roadmap.md)
 

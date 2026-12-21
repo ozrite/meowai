@@ -53,13 +53,13 @@
   <section class="hero">
     <div class="wrap hero-grid">
       <div class="hero-copy">
-        <div class="eyebrow"><span class="dot"></span> MIT licensed · v0.3.0 · macOS Apple Silicon</div>
+        <div class="eyebrow"><span class="dot"></span> MIT licensed · v0.4.0 · macOS Apple Silicon</div>
         <h1>Run <span class="grad">35B frontier MoE models</span> on a 16 GB laptop.</h1>
         <p class="lede">MeowAI is an open-source local inference studio: a fast Rust daemon, a <strong>Stream Engine</strong> that streams sparse-MoE experts straight from SSD, a one-click Hugging Face GGUF hub with resumable downloads, agent tools, and an OpenAI-compatible API — all inside <strong>one accountable folder</strong>.</p>
         <div class="cta-row">
           <a class="btn primary lg" href="https://github.com/ozrite/meowai/releases/latest/download/MeowAI_aarch64.dmg">
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
-            <span>Download for macOS <small>DMG · Apple Silicon · 38.9 MB</small></span>
+            <span>Download for macOS <small>DMG · Apple Silicon · 41 MB</small></span>
           </a>
           <a class="btn ghost lg" href="https://github.com/ozrite/meowai" target="_blank" rel="noopener">View source on GitHub</a>
         </div>
@@ -135,6 +135,12 @@
           <h3>Chat built for real work</h3>
           <p>Prompt presets, edit &amp; resend, duplicate chats, Markdown export, rename and search, a thinking toggle, agent tools with inline step cards, live tokens/s and first-token timing. Stop any reply instantly; chats stay in your browser profile.</p>
           <p class="tag">Live working animation · Stream live badge · Keyboard-friendly composer</p>
+        </article>
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></div>
+          <h3>Chat with your documents, locally</h3>
+          <p>Attach plain text, Markdown, code, CSV, JSON, YAML or logs to any message. Long files are trimmed and your query pulls the most relevant passages right in the browser — only those excerpts go to your local model. <strong>Nothing leaves this machine.</strong></p>
+          <p class="tag">Up to 6 files · 4 MB each · on-device keyword retrieval · attachment chips &amp; Markdown export</p>
         </article>
         <article class="card">
           <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18v3h3l6.3-6.3a4 4 0 0 0 5.4-5.4l-2.8 2.8-2.2-2.2 2.8-2.8z"/></svg></div>
@@ -238,7 +244,7 @@
           <p class="muted">macOS 14 or newer, arm64 (M1–M4+). ~250 MB free for the app; model sizes vary.</p>
           <a class="btn primary" href="https://github.com/ozrite/meowai/releases/latest/download/MeowAI_aarch64.dmg">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
-            <span>MeowAI_aarch64.dmg <small>v0.3.0 · 41 MB</small></span>
+            <span>MeowAI_aarch64.dmg <small>v0.4.0 · 41 MB</small></span>
           </a>
           <p class="fine">Checksums: <a href="https://github.com/ozrite/meowai/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> · <a href="https://github.com/ozrite/meowai/releases">all releases</a></p>
           <div class="note">
@@ -269,8 +275,8 @@ export OPENAI_API_KEY=mk_…  # API Keys → Create</code></pre>
         </article>
       </div>
       <div class="reqs">
-        <span><b>Desktop:</b> macOS 14+ · Apple Silicon (arm64)</span>
-        <span><b>Daemon &amp; CLI:</b> macOS · Linux (build from source)</span>
+        <span><b>Desktop:</b> macOS 14+ · Apple Silicon (arm64) — prebuilt DMG</span>
+        <span><b>Universal codebase:</b> macOS · Linux · Windows — build from source (see docs/platforms.md)</span>
         <span><b>Runtime:</b> llama.cpp b13515 · Metal on Apple Silicon, CPU fallback</span>
         <span><b>Data:</b> <code>~/.meowai</code> — delete or purge to uninstall cleanly</span>
       </div>

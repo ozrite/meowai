@@ -246,7 +246,12 @@ label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; 
 .modal-head { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 12px; }
 .modal-head h3 { margin: 0; font-size: 17px; letter-spacing: -0.02em; }
 .modal-head .x { margin-left: auto; }
-.toast-wrap { position: fixed; bottom: 18px; right: 18px; z-index: 200; display: flex; flex-direction: column; gap: 8px; }
+.toast-wrap {
+  position: fixed; top: 68px; right: 16px; bottom: auto; left: auto; z-index: 200;
+  display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+  max-width: min(380px, calc(100vw - 24px)); pointer-events: none;
+}
+.toast-wrap .toast { pointer-events: auto; }
 .toast {
   display: flex; align-items: center; gap: 9px; padding: 10px 14px; border-radius: 12px;
   background: var(--panel-3); border: 1px solid var(--border-strong); box-shadow: var(--shadow); font-size: 13px;
@@ -836,3 +841,14 @@ body { font-size: 13.5px; -webkit-font-smoothing: antialiased; }
 .draft-opt { display: flex; gap: 9px; align-items: flex-start; margin-top: 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel-2); cursor: pointer; font-size: 12.5px; line-height: 1.5; color: var(--text-2); }
 .draft-opt input { margin-top: 3px; accent-color: var(--accent); }
 .draft-opt b { color: var(--text); }
+
+/* Local document attachments (v0.4.0) */
+.attach-row{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+.attach-chip{display:inline-flex;align-items:center;gap:5px;max-width:230px;padding:3px 8px;border-radius:999px;border:1px solid var(--border);background:var(--panel-2);font-size:11.5px;color:var(--text-2);line-height:1.4}
+.attach-chip .ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.attach-chip em{font-style:normal;color:var(--muted);font-size:10.5px;flex:none}
+.attach-chip .attach-x{display:inline-flex;align-items:center;justify-content:center;border:0;background:none;color:var(--muted);cursor:pointer;padding:2px;border-radius:50%;flex:none}
+.attach-chip .attach-x:hover{color:var(--bad);background:color-mix(in srgb,var(--bad) 14%,transparent)}
+.attach-list{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
+.msg.user .attach-list .attach-chip{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.22);color:inherit}
+.msg.user .attach-list .attach-chip em{color:inherit;opacity:.75}
