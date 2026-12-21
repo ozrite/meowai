@@ -56,6 +56,10 @@ pub struct LoadedInfo {
     /// Hot-expert cache size in MiB (Stream Engine only).
     #[serde(default)]
     pub cache_mib: Option<u32>,
+    /// Extra decoding accelerator active for this launch: `mtp n=4`,
+    /// `dflash n=2` (draft head), or `ngram` (lookup speculation).
+    #[serde(default)]
+    pub spec: Option<String>,
 }
 
 pub struct ProxyResponse {
@@ -288,9 +292,19 @@ impl Engine {
         ctx_override: Option<u32>,
     ) -> Result<LoadedInfo> {
         let cfg = &self.inner.config;
-        let mut arts = self.inner.db.find_artifacts_by_group(group_id)?;
-        if arts.is_empty() {
+        let all_arts = self.inner.db.find_artifacts_by_group(group_id)?;
+        if all_arts.is_empty() {
             return Err(anyhow!("model '{group_id}' is not installed"));
+        }
+        // Draft heads are optional acceleration files living in the same group;
+        // only the primary model files decide readiness and fit.
+        let mut arts: Vec<crate::db::Artifact> = all_arts
+            .iter()
+            .filter(|a| a.kind == "model")
+            .cloned()
+            .collect();
+        if arts.is_empty() {
+            return Err(anyhow!("model '{group_id}' has no model files"));
         }
         if let Some(bad) = arts.iter().find(|a| a.status != STATUS_READY) {
             return Err(anyhow!(
@@ -299,6 +313,25 @@ impl Engine {
                 bad.status
             ));
         }
+        // Prefer the MTP draft head (best measured speed-up on Stream models);
+        // DFlash is the fallback when a repo only publishes that head.
+        let mut drafts: Vec<(String, std::path::PathBuf)> = all_arts
+            .iter()
+            .filter(|a| a.kind == "draft" && a.status == STATUS_READY)
+            .filter_map(|a| {
+                cfg.safe_rel_path(&a.rel_path)
+                    .ok()
+                    .filter(|p| p.is_file())
+                    .map(|p| (a.filename.clone(), p))
+            })
+            .collect();
+        drafts.sort_by(|a, b| {
+            draft_head_rank(&a.0)
+                .cmp(&draft_head_rank(&b.0))
+                .then_with(|| draft_quant_quality(&b.0).cmp(&draft_quant_quality(&a.0)))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let draft_head = drafts.into_iter().next();
         let llama = resolve_llama_server(cfg).ok_or_else(|| {
             anyhow!(
                 "llama-server runtime was not found. Run scripts/meowai.sh runtime install or set MEOWAI_LLAMA_SERVER."
@@ -432,6 +465,51 @@ impl Engine {
                     );
                 }
             }
+            let mut spec_label: Option<String> = None;
+            // Speculative decoding. Two measured profiles:
+            //  - Stream Engine (big MoE, weights mostly on SSD): a small MTP/DFlash
+            //    draft head on the GPU lifts decode ~25-70% depending on the task.
+            //    Drafts must stay on GPU (offloading the draft kills the gain).
+            //  - Resident (standard) models: prompt-lookup speculation
+            //    (`ngram-simple,ngram-cache`) is free speed on code, edits and
+            //    repeated text and roughly neutral on fresh prose.
+            if !spec.args.iter().any(|a| a == "--spec-type") {
+                if spec.mode == stream::EngineMode::Stream && has_gpu {
+                    if let Some((name, path)) = &draft_head {
+                        let is_dflash = name.to_ascii_lowercase().contains("dflash");
+                        let (stype, nmax, label) = if is_dflash {
+                            ("draft-dflash", "2", "dflash n=2")
+                        } else {
+                            ("draft-mtp", "4", "mtp n=4")
+                        };
+                        spec.args.extend([
+                            "--spec-type".to_string(),
+                            stype.to_string(),
+                            "--spec-draft-model".to_string(),
+                            path.display().to_string(),
+                            "--spec-draft-n-max".to_string(),
+                            nmax.to_string(),
+                        ]);
+                        spec.summary = format!("{} + {label} draft", spec.summary);
+                        spec_label = Some(label.to_string());
+                        tracing::info!(
+                            group = group_id,
+                            draft = %name,
+                            "speculative draft head enabled"
+                        );
+                    }
+                } else if spec.mode == stream::EngineMode::Standard
+                    && has_gpu
+                    && !env_flag_disabled("MEOWAI_SPEC_NGRAM")
+                {
+                    spec.args.extend([
+                        "--spec-type".to_string(),
+                        "ngram-simple,ngram-cache".to_string(),
+                    ]);
+                    spec.summary = format!("{} + ngram speculation", spec.summary);
+                    spec_label = Some("ngram".to_string());
+                }
+            }
             let spec = &spec;
             let _ = writeln!(
                 log,
@@ -532,6 +610,7 @@ impl Engine {
                 mode_label: spec.mode.label().to_string(),
                 streaming: spec.streaming,
                 cache_mib: spec.cache_mib,
+                spec: spec_label.clone(),
             };
             st.child = Some(child);
             st.loaded = Some(Loaded {
@@ -691,6 +770,42 @@ fn env_flag_disabled(key: &str) -> bool {
             "0" | "off" | "false" | "no" | "disabled"
         ),
         Err(_) => false,
+    }
+}
+
+/// Higher is better when several draft heads of the same family are on disk.
+fn draft_quant_quality(name: &str) -> u8 {
+    let n = name.to_ascii_lowercase();
+    const RANKS: [(&str, u8); 12] = [
+        ("q8_0", 60),
+        ("q6_k", 56),
+        ("q5_k_m", 52),
+        ("q5_k", 50),
+        ("q4_k_m", 46),
+        ("q4_k", 42),
+        ("q4_0", 40),
+        ("bf16", 30),
+        ("f16", 30),
+        ("f32", 30),
+        ("q3_k_m", 22),
+        ("q2_k", 10),
+    ];
+    RANKS
+        .iter()
+        .find(|(k, _)| n.contains(k))
+        .map(|(_, r)| *r)
+        .unwrap_or(10)
+}
+
+/// Preference order for ready draft heads attached to a model group.
+fn draft_head_rank(name: &str) -> u8 {
+    let n = name.to_ascii_lowercase();
+    if n.contains("mtp") {
+        0
+    } else if n.contains("dflash") {
+        1
+    } else {
+        2
     }
 }
 

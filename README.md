@@ -38,7 +38,7 @@ MeowAI is a complete local inference studio — think *LM Studio / Unsloth Studi
 
 Created and maintained by **[Asad Rashid (@ozrite)](https://github.com/ozrite)** · MIT licensed · no telemetry · no paywall.
 
-> **Status: v0.2.0.** Machine-aware Hub search, prompt presets, edit-and-resend, chat duplicate/export, KV cache reuse, Stream Engine, Fit Engine, parallel resumable downloads, API gateway, agent tools, MCP, web UI and the packaged desktop app are implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
+> **Status: v0.3.0.** Machine-aware Hub search, prompt presets, edit-and-resend, chat duplicate/export, KV cache reuse, lossless speculative decoding (MTP/DFlash draft heads + n-gram), Stream Engine, Fit Engine, parallel resumable downloads, API gateway, agent tools, MCP, web UI and the packaged desktop app are implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
 
 ---
 
@@ -74,6 +74,7 @@ When a sparse-MoE model is too large to keep resident but fits on disk, MeowAI s
 - **Quantized KV cache** (q4_0 ≤ 16 GB, q8_0 ≥ 24 GB), context auto-capped to protect the budget (8192 on 16 GB), `--gpu-layers 99 --fit off --flash-attn on`.
 - **Future-aware**: automatically adds `--moe-cache-prefetch` when a newer llama.cpp runtime advertises it.
 - **Never traps you**: any startup failure falls back to the standard profile automatically. Toggle with `MEOWAI_STREAM=off`; tune with `MEOWAI_STREAM_MIB` / `MEOWAI_STREAM_CTX`.
+- **Lossless speculative decoding**: if the model repo publishes MTP or DFlash draft heads, MeowAI discovers them (`draftHeads`), downloads the best one as a ledger-tracked `draft` artifact in the model group (`Add speed boost` in Model Hub), and launches `--spec-type draft-mtp --spec-draft-n-max 4` (DFlash fallback `n-max 2`). Resident GPU models automatically get n-gram speculation (`--spec-type ngram-simple,ngram-cache`, `MEOWAI_SPEC_NGRAM=off` to disable). Measured on Qwen4-35B-A3B + Stream Engine: **+27% average decode, +69% on copy-heavy output**; resident 4B copy-heavy **+175%**. Details in [docs/stream-engine.md](docs/stream-engine.md#speculative-decoding--draft-heads--n-gram).
 
 ### 🎛 Fit Engine — know before you download
 - Uses RAM, available RAM, GPU/VRAM (NVIDIA, Apple unified, AMD/Intel), free disk, and GGUF metadata (architecture, layers, expert counts, KV-per-token).

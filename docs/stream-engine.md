@@ -82,6 +82,46 @@ the reason in `llama-server.log`, and immediately launches the standard
 llama.cpp profile (`--fit on`, auto GPU layers). A failed stream attempt never
 leaves the model unavailable.
 
+## Speculative decoding — draft heads & n-gram
+
+Decode speed on Stream models is limited by how fast experts can be fetched
+per token. MeowAI therefore proposes several tokens per step with a cheap
+draft and lets the target model verify them in one pass — **lossless**, the
+output distribution is unchanged because every token is checked by the main
+model.
+
+- **Draft heads (Stream Engine).** Qwen4-family repos publish small MTP
+  (`mtp-Qwen4-35B-A3B-Q8_0.gguf`, ~2.0 GB) and DFlash
+  (`dflash2/…-Dflash2-Q8_0.gguf`, ~0.4 GB) draft heads. `GET /api/hub/model`
+  lists them as `draftHeads`, ranked MTP first, then DFlash, then by quant
+  quality. Model Hub can fetch the best head (`Add speed boost`, or the
+  "Also download speed-boost draft head" checkbox when downloading a model).
+  Drafts are ordinary ledger artifacts with `kind = "draft"` in the model's
+  group, so they are resumable, verified by SHA-256, shown in Files and
+  removed together with the model.
+  Launch flags: `--spec-type draft-mtp --spec-draft-model <abs path>
+  --spec-draft-n-max 4` (DFlash fallback: `draft-dflash`, `n-max 2`). The
+  draft must stay on the GPU (`--spec-draft-ngl 0` collapses throughput).
+- **n-gram speculation (resident models).** Standard GPU loads pass
+  `--spec-type ngram-simple,ngram-cache` — no extra files, free speed-up on
+  repeated or copy-heavy output, neutral on prose. Disable with
+  `MEOWAI_SPEC_NGRAM=off`.
+
+Sandbox sweep (llama.cpp b13515, Qwen4-35B-A3B IQ2_XXS + Stream args, decode
+tok/s prose / code / copy; base avg 8.6 / 8.9 / 9.5):
+
+| Speculation | prose | code | copy | notes |
+| --- | --- | --- | --- | --- |
+| `draft-mtp` n=4 | 10.6 / 11.8 / 10.5 (avg 11.0) | 11.1 / 13.6 / 9.2 (avg 11.3) | 18.2 / 13.1 / 16.7 (avg 16.0) | **chosen** — +27% avg, +69% copy |
+| `draft-mtp` n=3 | 9.5 avg | 9.9 avg | 13.2 avg | +10% / +39% copy |
+| `draft-dflash` n=2 | 12.3 / 7.7 | 11.0 / 7.5 | 12.4 / 8.8 | inconsistent — fallback only |
+| `draft-mtp` n=3, draft on CPU (`ngl 0`) | 3.6 | 2.7 | 4.2 | never do this |
+| `ngram-simple,ngram-cache` | 7.8 | 6.9 | 11.6 | hurts Stream — resident models only |
+
+Resident 4B (`Qwen3.5-4B Q4_K_M`, fits fully): n-gram combo gave prose 17.3
+(= baseline), code 20.0 (+1%), copy 53.8 (+175%). The active boost is shown
+in Chat (`loaded.spec`: `mtp n=4`, `dflash n=2`, or `ngram`).
+
 ## Roadmap — beyond the llama.cpp launch profile
 
 These are the kernel-level improvements that need a compiled fork of

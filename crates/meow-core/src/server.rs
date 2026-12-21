@@ -161,6 +161,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/models/unload", post(unload_model))
         .route("/api/models/delete", post(delete_model))
         .route("/api/models/resume", post(resume_models))
+        .route("/api/models/draft", post(model_draft))
+        .route("/api/models/draft/remove", post(model_draft_remove))
         .route("/api/hub/presets", get(hub_presets))
         .route("/api/hub/search", get(hub_search))
         .route("/api/hub/model", get(hub_model))
@@ -503,6 +505,20 @@ struct ModelFileView {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct DraftView {
+    id: String,
+    filename: String,
+    label: String,
+    kind: String,
+    size: Option<u64>,
+    downloaded_bytes: u64,
+    status: String,
+    error: Option<String>,
+    progress: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ModelGroupView {
     group_id: String,
     name: String,
@@ -520,6 +536,7 @@ struct ModelGroupView {
     fit: FitEstimate,
     primary_file: Option<String>,
     files: Vec<ModelFileView>,
+    draft: Option<DraftView>,
     created_at: i64,
     updated_at: i64,
 }
@@ -551,14 +568,22 @@ fn group_status(files: &[Artifact]) -> &'static str {
 
 fn build_group_views(state: &AppState, loaded: &Option<LoadedInfo>) -> Vec<ModelGroupView> {
     let hw = state.live_hardware();
-    let all = state.db.list_artifacts(Some("model")).unwrap_or_default();
+    let all = state.db.list_artifacts(None).unwrap_or_default();
     let mut groups: BTreeMap<String, Vec<Artifact>> = BTreeMap::new();
+    let mut draft_groups: BTreeMap<String, Vec<Artifact>> = BTreeMap::new();
     for a in all {
+        if a.kind != "model" && a.kind != "draft" {
+            continue;
+        }
         let gid = a
             .group_id
             .clone()
             .unwrap_or_else(|| inventory::stable_id("mdl_", &format!("local::{}", a.rel_path)));
-        groups.entry(gid).or_default().push(a);
+        if a.kind == "draft" {
+            draft_groups.entry(gid).or_default().push(a);
+        } else {
+            groups.entry(gid).or_default().push(a);
+        }
     }
     let active = state.hub.active_groups();
     let mut out = Vec::new();
@@ -625,6 +650,45 @@ fn build_group_views(state: &AppState, loaded: &Option<LoadedInfo>) -> Vec<Model
         } else {
             (downloaded_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
         };
+        let draft = draft_groups.remove(&group_id).and_then(|mut ds| {
+            ds.sort_by(|a, b| {
+                a.group_order
+                    .cmp(&b.group_order)
+                    .then_with(|| a.filename.cmp(&b.filename))
+            });
+            let d = ds.into_iter().next()?;
+            let fname_l = d.filename.to_ascii_lowercase();
+            let kind = if fname_l.contains("dflash") {
+                "dflash".to_string()
+            } else {
+                "mtp".to_string()
+            };
+            let total = d.expected_bytes.unwrap_or(d.downloaded_bytes);
+            let done = if d.status == STATUS_READY {
+                total
+            } else {
+                d.downloaded_bytes
+            };
+            let dprogress = if total == 0 {
+                if d.status == STATUS_READY { 1.0 } else { 0.0 }
+            } else {
+                (done as f64 / total as f64).clamp(0.0, 1.0)
+            };
+            Some(DraftView {
+                id: d.id.clone(),
+                label: d
+                    .variant
+                    .clone()
+                    .unwrap_or_else(|| format!("{} draft head", kind.to_ascii_uppercase())),
+                filename: d.filename.clone(),
+                kind,
+                size: d.expected_bytes,
+                downloaded_bytes: d.downloaded_bytes,
+                status: d.status.clone(),
+                error: d.error.clone(),
+                progress: dprogress,
+            })
+        });
         out.push(ModelGroupView {
             group_id: group_id.clone(),
             name,
@@ -632,7 +696,7 @@ fn build_group_views(state: &AppState, loaded: &Option<LoadedInfo>) -> Vec<Model
             variant,
             quant,
             status: status.to_string(),
-            active: active.iter().any(|g| g == &group_id),
+            active: active.iter().any(|g| g == &group_id) && status != "ready",
             ready: status == "ready",
             loaded: is_loaded,
             loaded_context: loaded
@@ -659,6 +723,7 @@ fn build_group_views(state: &AppState, loaded: &Option<LoadedInfo>) -> Vec<Model
                     rel_path: a.rel_path.clone(),
                 })
                 .collect(),
+            draft,
             created_at: files.first().map(|a| a.created_at).unwrap_or(0),
             updated_at: files.iter().map(|a| a.updated_at).max().unwrap_or(0),
         });
@@ -778,6 +843,68 @@ async fn resume_models(
     Ok(Json(json!({ "started": started })))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DraftRequest {
+    group_id: String,
+    filename: Option<String>,
+}
+
+/// Fetch a speculative draft head (MTP / DFlash GGUF) for an installed model group.
+async fn model_draft(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+    Json(req): Json<DraftRequest>,
+) -> ApiResult<Json<Value>> {
+    require(&auth, "models:download")?;
+    let gid = req.group_id.trim();
+    let model_art = state
+        .db
+        .find_artifacts_by_group(gid)
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .find(|a| a.kind == "model")
+        .ok_or_else(|| ApiError::not_found("model not found"))?;
+    let repo_id = model_art.repo_id.clone().ok_or_else(|| {
+        ApiError::bad(
+            "This model was added locally and has no Hugging Face repository to fetch a draft head from.",
+        )
+    })?;
+    let hw = state.live_hardware();
+    let wanted = req
+        .filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (filename, started) = state
+        .hub
+        .start_draft_download(&repo_id, gid, wanted, &hw)
+        .await
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok(Json(
+        json!({ "groupId": gid, "filename": filename, "started": started }),
+    ))
+}
+
+async fn model_draft_remove(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+    Json(req): Json<GroupRequest>,
+) -> ApiResult<Json<Value>> {
+    require(&auth, "models:download")?;
+    let gid = req.group_id.trim();
+    if let Some(l) = state.engine.loaded().await {
+        if l.group_id == gid {
+            return Err(ApiError::bad(
+                "Unload the model before removing its draft head.",
+            ));
+        }
+    }
+    let removed =
+        inventory::remove_draft_heads(&state.config, &state.db, gid).map_err(ApiError::internal)?;
+    Ok(Json(json!({ "removed": removed, "groupId": gid })))
+}
+
 // ---- Hub ------------------------------------------------------------------
 
 async fn hub_presets() -> Json<Vec<HubPreset>> {
@@ -849,6 +976,9 @@ async fn hub_model(
 struct DownloadRequest {
     repo_id: String,
     variant_key: String,
+    /// Also fetch the repository's best speculative draft head (MTP / DFlash) when available.
+    #[serde(default)]
+    with_draft: bool,
 }
 
 async fn hub_download(
@@ -860,7 +990,12 @@ async fn hub_download(
     let hw = state.live_hardware();
     let (group_id, started) = state
         .hub
-        .start_download(req.repo_id.trim(), req.variant_key.trim(), &hw)
+        .start_download(
+            req.repo_id.trim(),
+            req.variant_key.trim(),
+            &hw,
+            req.with_draft,
+        )
         .await
         .map_err(|e| ApiError::bad(e.to_string()))?;
     Ok(Json(json!({ "groupId": group_id, "started": started })))

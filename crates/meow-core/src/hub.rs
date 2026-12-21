@@ -81,6 +81,22 @@ pub struct HubModelDetail {
     /// Variant key the Fit Engine recommends for this machine (best quality that fits).
     pub recommended_variant_key: Option<String>,
     pub variants: Vec<HubVariant>,
+    /// Optional speculative-decoding draft heads (MTP / DFlash) published by the repo.
+    /// Downloading one lets the engine decode Stream models noticeably faster.
+    #[serde(default)]
+    pub draft_heads: Vec<DraftHead>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftHead {
+    pub filename: String,
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+    /// "mtp" (multi-token prediction head) or "dflash" (diffusion-style draft head).
+    pub kind: String,
+    pub label: String,
+    pub quant: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -610,11 +626,14 @@ impl Hub {
     }
 
     /// Create (or reuse) artifact records for one variant and start/resume downloads.
+    /// When `with_draft` is true and the repo publishes a draft head, the best one is
+    /// queued in the same group so the engine can accelerate decoding automatically.
     pub async fn start_download(
         &self,
         repo_id: &str,
         variant_key: &str,
         hardware: &HardwareSnapshot,
+        with_draft: bool,
     ) -> Result<(String, bool)> {
         let detail = self.model_detail(repo_id, hardware).await?;
         let variant = detail
@@ -665,8 +684,92 @@ impl Hub {
             };
             self.db.save_artifact(&artifact)?;
         }
+        if with_draft {
+            if let Some(head) = detail.draft_heads.first() {
+                self.save_draft_artifact(repo_id, &variant.group_id, head, 1000, now)?;
+            }
+        }
         let started = self.spawn_worker(variant.group_id.clone());
         Ok((variant.group_id.clone(), started))
+    }
+
+    fn save_draft_artifact(
+        &self,
+        repo_id: &str,
+        group_id: &str,
+        head: &DraftHead,
+        order: i32,
+        now: i64,
+    ) -> Result<()> {
+        validate_filename(&head.filename)?;
+        let id = stable_id("art_", &format!("{repo_id}::{}", head.filename));
+        let existing = self.db.get_artifact(&id)?;
+        let artifact = Artifact {
+            id,
+            kind: "draft".into(),
+            source: "hub".into(),
+            repo_id: Some(repo_id.to_string()),
+            filename: head.filename.clone(),
+            name: repo_id.to_string(),
+            rel_path: format!("models/{}/{}", repo_id, head.filename),
+            url: format!(
+                "{}/{}/resolve/main/{}?download=true",
+                self.endpoint,
+                Self::encode_path(repo_id),
+                Self::encode_path(&head.filename)
+            ),
+            expected_bytes: head.size,
+            downloaded_bytes: existing.as_ref().map(|e| e.downloaded_bytes).unwrap_or(0),
+            sha256: head.sha256.clone(),
+            status: if existing
+                .as_ref()
+                .map(|e| e.status == STATUS_READY)
+                .unwrap_or(false)
+            {
+                STATUS_READY.to_string()
+            } else {
+                STATUS_PENDING.to_string()
+            },
+            error: None,
+            group_id: Some(group_id.to_string()),
+            group_order: order,
+            shard_index: None,
+            shard_total: None,
+            variant: Some(head.label.clone()),
+            created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+            updated_at: now,
+            completed_at: existing.as_ref().and_then(|e| e.completed_at),
+        };
+        self.db.save_artifact(&artifact)?;
+        Ok(())
+    }
+
+    /// Fetch the best draft head (MTP / DFlash) for an already-known model group.
+    pub async fn start_draft_download(
+        &self,
+        repo_id: &str,
+        group_id: &str,
+        filename: Option<&str>,
+        hardware: &HardwareSnapshot,
+    ) -> Result<(String, bool)> {
+        let detail = self.model_detail(repo_id, hardware).await?;
+        let head = match filename {
+            Some(f) => detail
+                .draft_heads
+                .iter()
+                .find(|h| h.filename == f)
+                .ok_or_else(|| anyhow!("'{f}' is not a draft head published by {repo_id}"))?,
+            None => detail
+                .draft_heads
+                .first()
+                .ok_or_else(|| anyhow!("{repo_id} does not publish an MTP or DFlash draft head"))?,
+        };
+        if self.db.find_artifacts_by_group(group_id)?.is_empty() {
+            return Err(anyhow!("model group not found"));
+        }
+        self.save_draft_artifact(repo_id, group_id, head, 1000, now_secs())?;
+        let started = self.spawn_worker(group_id.to_string());
+        Ok((head.filename.clone(), started))
     }
 
     /// Resume a previously interrupted/failed group using its stored artifacts.
@@ -1626,6 +1729,7 @@ pub fn build_model_detail(
 ) -> HubModelDetail {
     let tags = value_strings(body.get("tags"));
     let mut files: Vec<HubFile> = Vec::new();
+    let mut drafts: Vec<DraftHead> = Vec::new();
     let mut total_repo_bytes = 0u64;
     if let Some(siblings) = body.get("siblings").and_then(Value::as_array) {
         for s in siblings {
@@ -1649,6 +1753,10 @@ pub fn build_model_detail(
                 .map(str::to_string);
             if let Some(sz) = size {
                 total_repo_bytes = total_repo_bytes.saturating_add(sz);
+            }
+            if let Some(head) = draft_head_from(&filename, size, sha256.clone()) {
+                drafts.push(head);
+                continue;
             }
             if !is_runnable_gguf(&filename) {
                 continue;
@@ -1746,6 +1854,20 @@ pub fn build_model_detail(
     let recommended_variant_key =
         choose_recommended_variant(&variants, downloads).map(|p| variants[p.index].key.clone());
 
+    // Draft heads: MTP first (measured +27% decode on Stream models), then DFlash;
+    // within a kind prefer the higher-quality quant that is still reasonably small.
+    drafts.sort_by(|a, b| {
+        let k = |kind: &str| if kind == "mtp" { 0u8 } else { 1u8 };
+        k(&a.kind)
+            .cmp(&k(&b.kind))
+            .then_with(|| {
+                draft_quant_rank(b.quant.as_deref()).cmp(&draft_quant_rank(a.quant.as_deref()))
+            })
+            .then_with(|| a.size.cmp(&b.size))
+            .then_with(|| a.filename.cmp(&b.filename))
+    });
+    drafts.dedup_by(|a, b| a.filename == b.filename);
+
     HubModelDetail {
         author,
         downloads,
@@ -1764,6 +1886,7 @@ pub fn build_model_detail(
         total_repo_bytes,
         recommended_variant_key,
         variants,
+        draft_heads: drafts,
         tags,
         repo_id: repo_id.to_string(),
     }
@@ -1864,6 +1987,67 @@ fn is_runnable_gguf(filename: &str) -> bool {
         "imatrix_", "cvec-", "cvec_", "consolidated",
     ];
     !AUX_PREFIX.iter().any(|p| base.starts_with(p))
+}
+
+/// Recognize a speculative-decoding draft head (MTP / DFlash) among repo siblings.
+fn draft_head_from(filename: &str, size: Option<u64>, sha256: Option<String>) -> Option<DraftHead> {
+    let lower = filename.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") {
+        return None;
+    }
+    let parts: Vec<&str> = lower.split('/').collect();
+    let base = parts.last().copied().unwrap_or("");
+    if ["lora", "adapter", "mmproj", "projector", "imatrix", "denseonly"]
+        .iter()
+        .any(|s| base.contains(s))
+    {
+        return None;
+    }
+    let kind = if base.contains("dflash") {
+        "dflash"
+    } else if base.contains("mtp") {
+        "mtp"
+    } else {
+        return None;
+    };
+    let quant = gguf::quant_from_filename(filename).or_else(|| {
+        // quant_from_filename only knows the common K-quants; draft heads also
+        // ship as plain Q4_K / Q5_K, so fall back to a substring scan.
+        [
+            "Q8_0", "Q6_K", "Q5_K_M", "Q5_K", "Q4_K_M", "Q4_K", "Q3_K_M", "Q3_K_S", "Q3_K", "Q2_K",
+            "BF16", "F16", "F32",
+        ]
+        .iter()
+        .find(|q| lower.contains(&q.to_ascii_lowercase()))
+        .map(|q| q.to_string())
+    });
+    let qtxt = quant.clone().unwrap_or_else(|| "draft".into());
+    let label = format!(
+        "{} {qtxt} draft head",
+        if kind == "dflash" { "DFlash" } else { "MTP" }
+    );
+    Some(DraftHead {
+        filename: filename.to_string(),
+        size,
+        sha256,
+        kind: kind.to_string(),
+        label,
+        quant,
+    })
+}
+
+fn draft_quant_rank(q: Option<&str>) -> u8 {
+    match q.unwrap_or("") {
+        "Q8_0" => 60,
+        "Q6_K" => 56,
+        "Q5_K_M" => 52,
+        "Q5_K" => 50,
+        "Q4_K_M" => 46,
+        "Q4_K" => 42,
+        "BF16" | "F16" | "F32" => 30,
+        "Q3_K_M" => 22,
+        _ => 10,
+    }
 }
 
 pub fn variant_key_for(filename: &str) -> String {

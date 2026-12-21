@@ -829,3 +829,10 @@ body { font-size: 13.5px; -webkit-font-smoothing: antialiased; }
 .preset-chip { cursor: pointer; border: 1px solid var(--border); background: var(--panel-2); color: var(--text-2); border-radius: 999px; padding: 3px 10px; font-size: 11.5px; font-weight: 600; font-family: inherit; transition: background .12s, color .12s, border-color .12s; }
 .preset-chip:hover { border-color: var(--accent); color: var(--text); }
 .preset-chip.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+
+/* Draft-head ("speed boost") controls */
+.draft-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.draft-row .tiny { flex: 1 1 180px; min-width: 0; }
+.draft-opt { display: flex; gap: 9px; align-items: flex-start; margin-top: 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel-2); cursor: pointer; font-size: 12.5px; line-height: 1.5; color: var(--text-2); }
+.draft-opt input { margin-top: 3px; accent-color: var(--accent); }
+.draft-opt b { color: var(--text); }

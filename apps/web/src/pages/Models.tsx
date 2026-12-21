@@ -96,6 +96,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
   const [detailLoading, setDetailLoading] = useState<string | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [withDraft, setWithDraft] = useState(true);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [confirmDelete, setConfirmDelete] = useState<ModelGroupView | null>(null);
   const [speeds, setSpeeds] = useState<Record<string, number>>({});
@@ -185,11 +186,36 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
     try {
       const d = await api.hubModel(repoId, force);
       setDetail(d);
+      setWithDraft(true);
       setSelectedKey(pickVariant(d.variants, modelsRef.current, d.recommendedVariantKey));
     } catch (e) {
       ctx.toast(errText(e), "bad");
     } finally {
       setDetailLoading(null);
+    }
+  };
+
+  const addDraft = async (m: ModelGroupView) => {
+    if (!m.repoId) {
+      ctx.toast("This model has no Hugging Face repo to fetch a draft head from.", "info");
+      return;
+    }
+    setBusy(`draftadd-${m.groupId}`);
+    try {
+      const d = await api.hubModel(m.repoId);
+      const head = d.draftHeads?.[0];
+      if (!head) {
+        ctx.toast(`No draft head is published for ${m.repoId.split("/")[1] ?? "this model"} — it already runs at full speed.`, "info");
+        return;
+      }
+      await api.getDraft(m.groupId, head.filename);
+      ctx.toast(`Fetching ${head.label} (${formatBytes(head.size)}). Faster decoding starts after the next load.`, "ok");
+    } catch (e) {
+      ctx.toast(errText(e), "bad");
+    } finally {
+      setBusy(null);
+      await refresh();
+      void ctx.refresh();
     }
   };
 
@@ -377,7 +403,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                         Resume download
                       </button>
                     ) : null}
-                    {m.ready && !m.loaded ? (
+                    {m.ready ? (
                       <button className="btn ghost sm" onClick={() => ctx.openModel(m.groupId)}>
                         Open in chat
                       </button>
@@ -386,7 +412,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                       className="btn ghost sm"
                       onClick={() => setExpanded((e) => ({ ...e, [m.groupId]: !e[m.groupId] }))}
                     >
-                      {filesOpen ? "Hide files" : `Files (${m.files.length})`}
+                      {filesOpen ? "Hide files" : `Files (${m.files.length + (m.draft ? 1 : 0)})`}
                     </button>
                     <button
                       className="btn ghost sm danger"
@@ -397,6 +423,60 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                       Delete
                     </button>
                   </div>
+
+                  {m.ready ? (
+                    m.draft ? (
+                      m.draft.status === "ready" ? (
+                        <div className="draft-row">
+                          <span className="pill ok">
+                            <Icon name="spark" size={11} /> {m.draft.label || "Draft head"} ready
+                          </span>
+                          <span className="tiny muted">Draft-head decoding is used automatically on the next load.</span>
+                          <button
+                            className="btn ghost sm"
+                            disabled={isBusy || m.loaded}
+                            title={m.loaded ? "Unload the model before removing its draft head" : "Remove the draft head from disk"}
+                            onClick={() => run(`draftrm-${m.groupId}`, () => api.removeDraft(m.groupId), "Draft head removed.")}
+                          >
+                            Remove boost
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="draft-row">
+                          <span className="pill warn">
+                            <Icon name="spark" size={11} /> Draft head{" "}
+                            {m.draft.status === "downloading" || m.draft.status === "verifying"
+                              ? `${Math.round(m.draft.progress * 100)}%`
+                              : m.draft.status}
+                          </span>
+                          <span className="tiny muted">
+                            {formatBytes(m.draft.downloadedBytes)} / {formatBytes(m.draft.size)}
+                          </span>
+                          {m.draft.status !== "downloading" && m.draft.status !== "verifying" ? (
+                            <button
+                              className="btn ghost sm"
+                              disabled={isBusy}
+                              onClick={() => run(`draftdl-${m.groupId}`, () => api.getDraft(m.groupId, m.draft!.filename), "Resuming draft head download.")}
+                            >
+                              Resume boost
+                            </button>
+                          ) : null}
+                        </div>
+                      )
+                    ) : m.repoId && m.fit.isMoe && (m.fit.tier === "offload" || m.fit.tier === "too_big") ? (
+                      <div className="draft-row">
+                        <button
+                          className="btn ghost sm"
+                          disabled={isBusy}
+                          title="Fetch this model's published draft head for faster decoding"
+                          onClick={() => void addDraft(m)}
+                        >
+                          <Icon name="spark" size={13} /> {busy === `draftadd-${m.groupId}` ? "Checking…" : "Add speed boost"}
+                        </button>
+                        <span className="tiny muted">Optional draft head — about +25% faster decoding with the Stream Engine.</span>
+                      </div>
+                    ) : null
+                  ) : null}
 
                   {filesOpen ? (
                     <div className="model-files">
@@ -414,6 +494,20 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                           </div>
                         </div>
                       ))}
+                      {m.draft ? (
+                        <div className="f" key={m.draft.id}>
+                          <div className="row between" style={{ gap: 8 }}>
+                            <span className="ellipsis mono small" title={m.draft.filename}>
+                              {m.draft.filename} · draft head
+                            </span>
+                            <span className={cx("dot-status", m.draft.status)} title={m.draft.status} />
+                          </div>
+                          <div className="tiny muted">
+                            {formatBytes(m.draft.downloadedBytes)} / {formatBytes(m.draft.size)} · {m.draft.status}
+                            {m.draft.error ? ` · ${m.draft.error}` : ""}
+                          </div>
+                        </div>
+                      ) : null}
                       <div className="tiny muted" style={{ marginTop: 8 }}>
                         Group <span className="mono">{m.groupId}</span> · context {m.loadedContext ? m.loadedContext.toLocaleString() : m.fit.recommendedContext.toLocaleString()} tokens
                       </div>
@@ -645,7 +739,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                   existing={findGroup(models, selectedVariant.groupId)}
                   busy={busy}
                   onDownload={() => {
-                    run(`hubdl-${selectedVariant.groupId}`, () => api.download(detail.repoId, selectedVariant.key), "Download started. You can close this window — progress stays visible in the library.");
+                    run(`hubdl-${selectedVariant.groupId}`, () => api.download(detail.repoId, selectedVariant.key, withDraft && (detail.draftHeads?.length ?? 0) > 0), "Download started. You can close this window — progress stays visible in the library.");
                     setDetail(null);
                   }}
                   onResume={(groupId) => run(`resume-${groupId}`, () => api.resumeModel(groupId), "Resuming download.")}
@@ -712,6 +806,15 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
               })}
             </div>
           )}
+          {detail.draftHeads && detail.draftHeads.length > 0 ? (
+            <label className="draft-opt">
+              <input type="checkbox" checked={withDraft} onChange={(e) => setWithDraft(e.target.checked)} />
+              <span>
+                <b>Add {detail.draftHeads[0].label}</b> ({formatBytes(detail.draftHeads[0].size)}) — speculative decoding for about
+                +25% faster replies on the Stream Engine. Downloaded with the model; optional.
+              </span>
+            </label>
+          ) : null}
           {selectedVariant ? (
             <div className="small muted" style={{ marginTop: 12 }}>
               Estimated fit uses free memory right now, a safe reserve, and KV-cache needs for context. These are estimates — the

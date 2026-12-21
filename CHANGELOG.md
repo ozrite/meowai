@@ -2,6 +2,26 @@
 
 All notable changes to MeowAI are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] — 2026-12-21
+
+The "faster by design" release: lossless speculative decoding built into every load path, verified on 16 GB hardware.
+
+### Added
+- **Draft-head (speculative decoding) support for Stream Engine models.** Qwen4-family repos publish MTP / DFlash draft heads; MeowAI discovers them from the repo file list (ranked MTP first, then DFlash, then best quant), downloads them as ledger-tracked `draft` artifacts in the model group, and launches llama.cpp with `--spec-type draft-mtp --spec-draft-model … --spec-draft-n-max 4` (or `draft-dflash … n-max 2` as fallback).
+  - Measured on Apple M3 16 GB, Qwen4-35B-A3B IQ2_XXS (Stream Engine): **+27% average decode** (prose +27%, code +27%, copy-heavy +69%); sample run 8.6 → 11.0 tok/s.
+  - New endpoints: `POST /api/models/draft` `{groupId, filename?}` (download/attach the best or a specific draft head), `POST /api/models/draft/remove` `{groupId}`. `POST /api/hub/download` accepts `withDraft: true`. `GET /api/hub/model` returns `draftHeads`; `GET /api/models` adds `draft` and `withDraft` per group; `LoadedInfo` adds `spec`.
+  - Model Hub: **Add speed boost** row on library cards (progress while downloading, Remove boost), "Also download speed-boost draft head" checkbox in the repo modal, draft listed in Files.
+  - Chat shows the active boost next to the model name ("MTP draft boost", "DFlash draft boost").
+- **Automatic n-gram speculative decoding for resident models.** Standard GPU loads pass `--spec-type ngram-simple,ngram-cache` (disable with `MEOWAI_SPEC_NGRAM=off`): prose unchanged, code +1–23%, copy/repetitive output +71–175% in the sandbox sweep; Chat shows "n-gram boost".
+- Engine draft selection prefers MTP over DFlash and higher-quality draft quants (Q8_0 > Q6_K > …).
+
+### Changed
+- Inventory, reconcile, doctor and delete treat `kind = "draft"` artifacts as first-class ledger entries — never counted as models, removed with their group, downloadable/resumable like any other artifact.
+- Version 0.3.0 across daemon, CLI, web UI, desktop shell, installers and landing page.
+
+### Notes
+- Sandbox research: `draft-mtp` n=4 beat `draft-dflash` n=2 (which was inconsistent); n-gram speculation hurt Stream models (−9…−27% on prose/code), so n-gram is enabled only for resident (non-streaming) models. Speculative decoding is lossless — the draft proposes, the target model verifies every token.
+
 ## [0.2.0] — 2026-12-20
 
 The "knows your machine" release: the Model Hub now scores every Hugging Face search result against the hardware the daemon is running on, and Chat gains the day-to-day tools people expect from a serious local AI studio.
@@ -47,5 +67,6 @@ First public release.
 - **CLI (`meowai`) & desktop app** — setup/start/stop/models/install/search/presets/ask/keys/doctor/repair/backup/update/uninstall; Tauri v2 macOS app bundling `meowd`, the web UI and llama.cpp b13515 runtime (DMG).
 - **Landing page & docs** — https://ozrite.github.io/meowai/ and `docs/` (architecture, API, agent tools, Stream Engine, extending, roadmap).
 
+[0.3.0]: https://github.com/ozrite/meowai/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ozrite/meowai/releases/tag/v0.2.0
 [0.1.0]: https://github.com/ozrite/meowai/releases/tag/v0.1.0

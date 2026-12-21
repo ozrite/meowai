@@ -104,9 +104,19 @@ function modelDescription(m: ModelGroupView | undefined): string {
 
 /** Extra description shown while a model is live, highlighting the Stream engine. */
 function liveModeDescription(loaded: LoadedInfo | null | undefined, groupId: string | undefined): string | null {
-  if (!loaded || !groupId || loaded.groupId !== groupId || !loaded.streaming) return null;
-  const cache = loaded.cacheMib ? `${formatBytes(loaded.cacheMib * 1024 * 1024)} expert cache` : "MoE streaming";
-  return `${loaded.modeLabel ?? "MeowAI Stream"} · ${cache}`;
+  if (!loaded || !groupId || loaded.groupId !== groupId) return null;
+  const bits: string[] = [];
+  if (loaded.streaming) {
+    bits.push(loaded.modeLabel ?? "MeowAI Stream");
+    bits.push(loaded.cacheMib ? `${formatBytes(loaded.cacheMib * 1024 * 1024)} expert cache` : "MoE streaming");
+  }
+  if (loaded.spec) {
+    if (loaded.spec === "ngram") bits.push("n-gram boost");
+    else if (loaded.spec.startsWith("mtp")) bits.push("MTP draft boost");
+    else if (loaded.spec.startsWith("dflash")) bits.push("DFlash draft boost");
+    else bits.push(`${loaded.spec} boost`);
+  }
+  return bits.length ? bits.join(" · ") : null;
 }
 
 /** Live token estimate from streamed characters. */

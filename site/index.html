@@ -53,7 +53,7 @@
   <section class="hero">
     <div class="wrap hero-grid">
       <div class="hero-copy">
-        <div class="eyebrow"><span class="dot"></span> MIT licensed · v0.2.0 · macOS Apple Silicon</div>
+        <div class="eyebrow"><span class="dot"></span> MIT licensed · v0.3.0 · macOS Apple Silicon</div>
         <h1>Run <span class="grad">35B frontier MoE models</span> on a 16 GB laptop.</h1>
         <p class="lede">MeowAI is an open-source local inference studio: a fast Rust daemon, a <strong>Stream Engine</strong> that streams sparse-MoE experts straight from SSD, a one-click Hugging Face GGUF hub with resumable downloads, agent tools, and an OpenAI-compatible API — all inside <strong>one accountable folder</strong>.</p>
         <div class="cta-row">
@@ -105,6 +105,12 @@
           <h3>Stream Engine for sparse MoE</h3>
           <p>When a frontier MoE model is larger than free memory, MeowAI sizes a hot-expert cache, keeps cold experts streaming straight from SSD (direct I/O, q4_0 KV), lazily maps Engram tables, and falls back automatically if the runtime rejects a flag.</p>
           <p class="tag">Verified: Qwen4-35B-A3B Uncensored · 22.41 GB · 16 GB M3 → 6.2 tok/s decode</p>
+        </article>
+        <article class="card">
+          <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/><circle cx="12" cy="12" r="3.2"/></svg></div>
+          <h3>Lossless speculative decoding, built in</h3>
+          <p>Repos with MTP or DFlash draft heads get them discovered, downloaded as ledger-tracked artifacts and launched automatically — the target model verifies every token, so quality is untouched. Resident GPU models get free n-gram speculation with zero extra files. <strong>No flags to learn, no settings to tune.</strong></p>
+          <p class="tag">Measured: Qwen4-35B-A3B Stream + MTP draft → +27% decode avg · copy-heavy +69% · 4B resident → copy +175%</p>
         </article>
         <article class="card">
           <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.35-4.35M11 8v6M8 11h6"/></svg></div>
@@ -232,7 +238,7 @@
           <p class="muted">macOS 14 or newer, arm64 (M1–M4+). ~250 MB free for the app; model sizes vary.</p>
           <a class="btn primary" href="https://github.com/ozrite/meowai/releases/latest/download/MeowAI_aarch64.dmg">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
-            <span>MeowAI_aarch64.dmg <small>v0.2.0 · 39 MB</small></span>
+            <span>MeowAI_aarch64.dmg <small>v0.3.0 · 41 MB</small></span>
           </a>
           <p class="fine">Checksums: <a href="https://github.com/ozrite/meowai/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> · <a href="https://github.com/ozrite/meowai/releases">all releases</a></p>
           <div class="note">

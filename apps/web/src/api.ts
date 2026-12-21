@@ -91,10 +91,10 @@ export const api = {
     ),
   hubModel: (repoId: string, refresh = false) =>
     request<HubModelDetail>(`/api/hub/model?repoId=${encodeURIComponent(repoId)}${refresh ? '&refresh=1' : ''}`),
-  download: (repoId: string, variantKey: string) =>
+  download: (repoId: string, variantKey: string, withDraft = false) =>
     request<{ groupId: string; started: boolean }>('/api/hub/download', {
       method: 'POST',
-      body: JSON.stringify({ repoId, variantKey }),
+      body: JSON.stringify({ repoId, variantKey, withDraft }),
     }),
   cancelDownload: (groupId: string) =>
     request<{ cancelled: boolean }>('/api/hub/cancel', { method: 'POST', body: JSON.stringify({ groupId }) }),
@@ -110,6 +110,16 @@ export const api = {
     request<{ removed: unknown }>('/api/models/delete', { method: 'POST', body: JSON.stringify({ groupId }) }),
   resumeModel: (groupId?: string) =>
     request<{ started: string[] }>('/api/models/resume', { method: 'POST', body: JSON.stringify(groupId ? { groupId } : {}) }),
+  getDraft: (groupId: string, filename?: string) =>
+    request<{ groupId: string; filename: string; started: boolean }>('/api/models/draft', {
+      method: 'POST',
+      body: JSON.stringify(filename ? { groupId, filename } : { groupId }),
+    }),
+  removeDraft: (groupId: string) =>
+    request<{ removed: string[]; groupId: string }>('/api/models/draft/remove', {
+      method: 'POST',
+      body: JSON.stringify({ groupId }),
+    }),
 
   keys: () => request<{ keys: PublicKey[]; availableScopes: string[] }>('/api/keys'),
   createKey: (name: string, scopes: string[]) =>

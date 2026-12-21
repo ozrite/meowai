@@ -21,11 +21,13 @@ Default base: `http://127.0.0.1:18787`. All `/api/*` and `/v1/*` requests need
 | POST | `/api/models/load` | admin | `{groupId, contextSize?}` → `{loaded}` |
 | POST | `/api/models/unload` | admin | `{loaded: null}` |
 | POST | `/api/models/resume` | models:download | `{groupId?}` → `{started: string[]}` |
+| POST | `/api/models/draft` | models:download | `{groupId, filename?}` → `{filename, started}` — download/attach the best (or a specific) MTP/DFlash draft head for a Hub model |
+| POST | `/api/models/draft/remove` | admin | `{groupId}` → `{removed}` — remove the attached draft head (artifact + file) |
 | POST | `/api/models/delete` | admin | `{groupId}` → `{removed: true}` |
 | GET | `/api/hub/presets` | models:read | curated repos (`HubPreset[]`) |
-| GET | `/api/hub/search?q=&limit=&uncensoredOnly=` | models:read | `{items, query}` |
-| GET | `/api/hub/model?repoId=&refresh=` | models:read | quant variants with per-machine `fit` |
-| POST | `/api/hub/download` | models:download | `{repoId, variantKey}` → `{groupId, started}` |
+| GET | `/api/hub/search?q=&limit=&uncensoredOnly=&recommended=&sortByFit=` | models:read | `{items, query, recommendedCount, machine}` — each item carries machine `fit`, best variant, `recommended`, `suitability`, `recommendation` |
+| GET | `/api/hub/model?repoId=&refresh=` | models:read | quant variants with per-machine `fit`, `recommendedVariantKey`, `draftHeads` |
+| POST | `/api/hub/download` | models:download | `{repoId, variantKey, withDraft?}` → `{groupId, started}` |
 | POST | `/api/hub/cancel` | models:download | `{groupId}` → `{cancelled}` (partial data kept) |
 | GET | `/api/inventory` | any | artifacts, stats, orphan partials, incomplete groups |
 | GET | `/api/doctor` | any | checks, reconcile summary, stats |

@@ -78,6 +78,27 @@ export interface ModelFileView {
   relPath: string;
 }
 
+export interface DraftView {
+  id: string;
+  filename: string;
+  label: string;
+  kind: string;
+  size: number | null;
+  downloadedBytes: number;
+  status: string;
+  error: string | null;
+  progress: number;
+}
+
+export interface DraftHead {
+  filename: string;
+  size: number | null;
+  sha256: string | null;
+  kind: string;
+  label: string;
+  quant: string | null;
+}
+
 export interface ModelGroupView {
   groupId: string;
   name: string;
@@ -95,6 +116,7 @@ export interface ModelGroupView {
   fit: FitEstimate;
   primaryFile: string | null;
   files: ModelFileView[];
+  draft?: DraftView | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -117,6 +139,8 @@ export interface LoadedInfo {
   streaming?: boolean;
   /** Hot-expert MoE cache size in MiB when streaming. */
   cacheMib?: number | null;
+  /** Active speculative decoding mode, e.g. "mtp n=4", "dflash n=2" or "ngram". */
+  spec?: string | null;
 }
 
 export interface DownloadProgress {
@@ -229,6 +253,7 @@ export interface HubModelDetail {
   totalRepoBytes: number;
   variants: HubVariant[];
   recommendedVariantKey?: string | null;
+  draftHeads?: DraftHead[];
 }
 
 export interface PublicKey {
