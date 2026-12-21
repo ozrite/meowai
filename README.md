@@ -38,7 +38,7 @@ MeowAI is a complete local inference studio — think *LM Studio / Unsloth Studi
 
 Created and maintained by **[Asad Rashid (@ozrite)](https://github.com/ozrite)** · MIT licensed · no telemetry · no paywall.
 
-> **Status: v0.5.0.** Local document, image and video-frame attachments in Chat (PDF & DOCX text extraction, vision projectors), an orphan-proof process lifecycle (watchdog, parent-death detection, boot sweep), lossless speculative decoding (MTP/DFlash draft heads + n-gram boost), Stream Engine, Fit Engine, machine-aware Hub search, parallel resumable downloads, an OpenAI-compatible API gateway, agent tools, MCP, the web UI and the packaged desktop app — implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
+> **Status: v0.6.0.** Full voice loop in Chat — read aloud with system voices and auto-read, plus working dictation (browser speech recognition with local whisper fallback) — and every chat option exposed (Top P, Top K, Repeat penalty, Seed, Vision, Agent tools, Voice). Also includes: local document, image and video-frame attachments (PDF & DOCX extraction, vision projectors), an orphan-proof process lifecycle (watchdog, parent-death detection, boot sweep), lossless speculative decoding (MTP/DFlash draft heads + n-gram boost), Stream Engine, Fit Engine, machine-aware Hub search, parallel resumable downloads, OpenAI-compatible API gateway, agent tools, MCP, web UI and packaged desktop app — implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
 
 ---
 
@@ -121,6 +121,12 @@ SQLite (WAL) ledger for every artifact, API key, and extension. Status machine:
 
 Scopes: `chat`, `models:read`, `models:download`, `extensions`, `admin`. Keys (`mk_…`) are Argon2id-hashed, shown once, revocable; last use is recorded. The desktop session key is loopback-protected in `run/local-api-key` (0600). `model: "auto"` (or a group id, filename, repo or keyword) loads a local model on demand.
 
+### 🎙 Voice in & out — read aloud + dictation
+
+- **Read aloud & auto-read.** Every finished reply has a **Read aloud** button (Stop while playing); enable **Auto-read replies** to speak new final answers. Pick any macOS **system voice** (183+ via `say -v '?'`, shown as `Name · locale`) and a **Speaking rate** (110–280). The daemon returns a local WAV (`POST /api/voice/speak` → `audio/wav`, text ≤ 5000 chars); if TTS is unavailable, Chat falls back to browser `speechSynthesis`.
+- **Working dictation.** The **Dictate** mic pill in the composer uses browser Speech Recognition (Chrome/Edge and capable webviews) with live interim words and 12 languages, appending speech to what you already typed. When live recognition is unavailable and `whisper-cli` is installed (`~/.meowai/bin/whisper/`), Chat records with `MediaRecorder`, posts to `POST /api/voice/transcribe`, and transcribes locally via `afconvert` + `whisper-cli` — nothing leaves the machine. The desktop `Info.plist` declares microphone and speech-recognition usage strings.
+- **All chat options.** Chat settings exposes **Temperature, Top P, Top K, Repeat penalty, Seed, Max reply tokens, System prompt + presets, Thinking, Agent tools, Vision, Read-aloud voice, Speaking rate, Auto-read and Dictation language** — validated, persisted and sent with every request. See [`docs/voice.md`](docs/voice.md).
+
 ### 🎨 Studio UI
 
 - **Rich attachments in Chat:** paperclip in the composer attaches documents (text, Markdown, code, CSV/JSON, PDF, DOCX), images and videos; thumbnails and frame chips show in the composer and bubbles, and Markdown exports list them.
@@ -128,7 +134,7 @@ React 19 + Vite + strict TypeScript, no UI framework bloat:
 - Chat with streaming markdown, collapsible *Thinking* (reasoning), tool-step cards, model loading/running animation, live token/s, per-message stats, copy, regenerate, Stop.
 - Chat history rail: rename (pencil or double-click), duplicate, delete with confirmation, search; export any chat as Markdown.
 - Prompt presets (Default, Concise, Senior engineer, Explain simply, Editor, Analyst) and edit-and-resend on any user message.
-- Prominent **model selector** in the composer; **Thinking**, **Agent tools**, and **Chat settings** (temperature, max output tokens, system prompt) pills.
+- Prominent **model selector** in the composer; **Attach**, **Thinking**, **Agent tools**, **Dictate** and **Chat settings** (temperature, top-p, top-k, repeat penalty, seed, max tokens, system prompt/presets, vision, voice/rate/auto-read, dictation language) pills. Read-aloud on each reply.
 - Model Hub, API Keys, Extensions, Storage & Health (doctor + one-click repair + ledger), Settings.
 - **Six hand-tuned themes** (Unsloth-inspired default, Amethyst, Ocean, Jade, Ember, Sakura) × light/dark, `⌘/Ctrl + J` toggles mode.
 - Accessible: keyboard paths, focus management, labels, reduced-motion-safe animations, responsive drawer on small windows.

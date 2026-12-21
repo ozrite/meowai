@@ -128,6 +128,24 @@ export interface ChatVideo {
   frameData?: { dataUrl: string; t: number }[];
 }
 
+export interface VoiceInfo {
+  name: string;
+  locale: string;
+  sample?: string | null;
+}
+
+export interface WhisperStatus {
+  installed: boolean;
+  cli?: string | null;
+  model?: string | null;
+}
+
+export interface VoiceList {
+  voices: VoiceInfo[];
+  tts: boolean;
+  whisper: WhisperStatus;
+}
+
 export interface ModelGroupView {
   groupId: string;
   name: string;

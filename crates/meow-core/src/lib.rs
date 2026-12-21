@@ -15,6 +15,7 @@ pub mod inventory;
 pub mod keys;
 pub mod server;
 pub mod tools;
+pub mod voice;
 pub mod stream;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,6 +1,7 @@
 import type {
   Artifact, Bootstrap, ChatFile, ChatImage, ChatMessage, DoctorReport, Extension, HubModelDetail, HubPreset,
   HubSearchResponse, Inventory, LoadedInfo, ModelGroupView, Overview, PublicKey, Settings, ToolCallResponse, ToolInfo,
+  VoiceList,
 } from './types';
 
 const KEY_STORAGE = 'meowai.apiKey';
@@ -33,6 +34,21 @@ export function setApiBase(url: string) {
 
 export function getKey(): string | null {
   return localStorage.getItem(KEY_STORAGE);
+}
+
+/** Synthesize speech with the local daemon (macOS `say` WAV). Throws on failure. */
+export async function speakWav(text: string, voice?: string, rate?: number): Promise<Blob> {
+  const token = getKey();
+  const res = await fetch(`${apiBase()}/api/voice/speak`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ text, ...(voice ? { voice } : {}), ...(rate ? { rate } : {}) }),
+  });
+  if (!res.ok) throw new ApiError(res.status, await extractError(res));
+  return await res.blob();
 }
 
 export function setKey(token: string | null) {
@@ -147,6 +163,9 @@ export const api = {
   deleteExtension: (id: string) => request<{ removed: boolean }>(`/api/extensions/${id}`, { method: 'DELETE' }),
 
   /** Enabled agent tools (built-ins + MCP servers) the model may call. */
+  voices: () => request<VoiceList>('/api/voice/voices'),
+  transcribe: (audio: string, language?: string) =>
+    request<{ text: string }>('/api/voice/transcribe', { method: 'POST', body: JSON.stringify({ audio, language }) }),
   tools: () => request<{ tools: ToolInfo[] }>('/api/tools'),
   callTool: (name: string, input: unknown) =>
     request<ToolCallResponse>('/api/tools/call', { method: 'POST', body: JSON.stringify({ name, arguments: input }) }),
@@ -171,6 +190,14 @@ export interface StreamOptions {
   /** Hard cap for the reply so a rambling model can never hang the UI. */
   maxTokens?: number;
   temperature?: number;
+  /** Nucleus sampling cutoff (top_p), 0.05..1. */
+  topP?: number;
+  /** Top-K sampling cutoff (0 = off). */
+  topK?: number;
+  /** Repetition penalty (repeat_penalty), 0.5..2. */
+  repeatPenalty?: number;
+  /** Seed for reproducible replies; omitted or -1 = random. */
+  seed?: number;
   /** Enables Qwen3/3.5-style reasoning when the chat template supports it. */
   thinking?: boolean;
   /** Optional system prompt prepended to the request only. */
@@ -363,6 +390,10 @@ export async function streamChat(
       stream: true,
       stream_options: { include_usage: true },
       temperature: options.temperature ?? 0.7,
+      ...(typeof options.topP === 'number' ? { top_p: options.topP } : {}),
+      ...(typeof options.topK === 'number' && options.topK > 0 ? { top_k: options.topK } : {}),
+      ...(typeof options.repeatPenalty === 'number' ? { repeat_penalty: options.repeatPenalty } : {}),
+      ...(typeof options.seed === 'number' && options.seed >= 0 ? { seed: options.seed } : {}),
       max_tokens: options.maxTokens ?? 1024,
       chat_template_kwargs: { enable_thinking: options.thinking ?? false },
       ...(options.tools?.length ? { tools: options.tools, tool_choice: 'auto' } : {}),

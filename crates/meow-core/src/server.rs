@@ -35,7 +35,7 @@ use crate::{
     hub::{self, Hub, HubModelDetail, HubPreset},
     inventory::{self, DoctorReport, IncompleteGroup, InventoryStats, OrphanFile},
     keys::{AuthInfo, KeyManager, ALL_SCOPES},
-    tools,
+    tools, voice,
     VERSION,
 };
 
@@ -182,6 +182,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/tools", get(list_tools))
         .route("/api/tools/call", post(call_tool))
+        .route("/api/voice/voices", get(voice_voices))
+        .route("/api/voice/speak", post(voice_speak))
+        .route("/api/voice/transcribe", post(voice_transcribe))
         .route("/api/settings", get(settings_view))
         .route("/v1/models", get(openai_models))
         .route("/v1/models/{id}", get(openai_model_one))
@@ -1393,6 +1396,67 @@ async fn call_tool(
         Ok(result) => Ok(Json(json!({ "ok": true, "name": name, "result": result }))),
         Err(e) => Ok(Json(json!({ "ok": false, "name": name, "error": format!("{e:#}") }))),
     }
+}
+
+// ---- voice: spoken replies + dictation -----------------------------------
+
+async fn voice_voices(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+) -> ApiResult<Json<Value>> {
+    require(&auth, "chat")?;
+    let voices = voice::list_voices().await;
+    Ok(Json(json!({
+        "tts": voice::tts_available(),
+        "voices": voices,
+        "speakChars": 5000,
+        "whisper": voice::whisper_status(&state.config),
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpeakRequest {
+    text: String,
+    voice: Option<String>,
+    rate: Option<i64>,
+}
+
+async fn voice_speak(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+    Json(req): Json<SpeakRequest>,
+) -> ApiResult<Response> {
+    require(&auth, "chat")?;
+    let bytes = voice::synth_wav(&state.config, &req.text, req.voice.as_deref(), req.rate)
+        .await
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "audio/wav")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .body(Body::from(bytes))
+        .map_err(|e| ApiError::internal(anyhow::anyhow!("could not build audio response: {e}")))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TranscribeRequest {
+    audio: String,
+    language: Option<String>,
+}
+
+async fn voice_transcribe(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+    Json(req): Json<TranscribeRequest>,
+) -> ApiResult<Json<Value>> {
+    require(&auth, "chat")?;
+    let text = voice::transcribe(&state.config, &req.audio, req.language.as_deref())
+        .await
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok(Json(json!({ "text": text })))
 }
 
 async fn settings_view(

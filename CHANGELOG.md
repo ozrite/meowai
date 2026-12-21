@@ -2,6 +2,25 @@
 
 All notable changes to MeowAI are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] — 2026-12-21
+
+The "voice in & out + every chat knob" release.
+
+### Added
+- **Read aloud (text-to-speech).** Every finished assistant reply has a **Read aloud** button (click again to Stop). Turn on **Auto-read replies** to speak new final answers automatically.
+  - Voices come from your macOS system voices (`say -v '?'`, typically 183+ including Samantha, Daniel, Albert, Aman, Piya, Montse, …), selectable by `Name · locale`, with a **Speaking rate** slider (110–280, default 185).
+  - New daemon endpoints: `GET /api/voice/voices` (`{tts, voices, speakChars, whisper}`), `POST /api/voice/speak` (`{text, voice?, rate?}` → `audio/wav`, PCM 16-bit mono 22.05 kHz; text ≤ 5000 chars), `POST /api/voice/transcribe` (`{audio, language?}` → `{text}`). Scope `chat`.
+  - Playback uses `Audio` + WAV from the local daemon; if TTS is unavailable or playback fails, Chat falls back to browser `speechSynthesis` automatically.
+- **Working dictation in Chat.** New **Dictate** mic pill in the composer toolbar (pulsing red dot + Listening… + live interim words + footer note “Listening… speak now. Press the mic again to stop.”). Spoken text appends to whatever is already typed.
+  - Primary: browser Speech Recognition (`SpeechRecognition` / `webkitSpeechRecognition`) with a **Dictation language** select (12 locales: en-US, en-GB, en-IN, ur-PK, hi-IN, ar-SA, es-ES, fr-FR, de-DE, pt-BR, zh-CN, ja-JP).
+  - Offline fallback: when live recognition is unavailable and `whisper-cli` is installed (`~/.meowai/bin/whisper/` or `MEOWAI_WHISPER_CLI`), Chat records with `MediaRecorder` and posts the clip to `/api/voice/transcribe`, which converts to 16 kHz mono WAV via `afconvert` and runs `whisper-cli` locally. The Voice box shows `· whisper ready` when found.
+  - Desktop `Info.plist` now declares `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription`; clear guidance is shown for permission errors or unsupported browsers.
+- **All chat options in Chat settings.** Sampling grid adds **Top P** (0.05–1), **Top K** (off/10/20/40/64/100), **Repeat penalty** (1.0–1.5), **Seed** (`-1` random or fixed), alongside Temperature, Max reply tokens, System prompt + 6 presets. Behavior: **Thinking**, **Agent tools**, new **Vision** checkbox (turn vision off to block images & video frames in requests). Voice: voice picker, speaking rate, auto-read, dictation language. All persisted in `meowai.chatSettings`, validated on load, and sent to `/v1/chat/completions` (`top_p`, `top_k`, `repeat_penalty`, `seed`).
+- **Docs:** new [`docs/voice.md`](docs/voice.md) covering read-aloud, dictation, offline whisper install, permissions, privacy notes, all options and the voice API.
+
+### Changed
+- Version 0.6.0 across daemon, CLI, web UI, desktop shell and installers; landing page gains the "Voice in & out" feature card.
+
 ## [0.5.0] — 2026-12-21
 
 The "vision, video & zero orphans" release.

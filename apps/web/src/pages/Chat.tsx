@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, streamChat } from "../api";
+import { api, speakWav, streamChat } from "../api";
 import type { AppCtx } from "../App";
 import { CatLogo, Icon } from "../components/Icons";
 import { ConfirmDialog, FitPill, ProgressBar } from "../components/Ui";
 import { Markdown } from "../components/Markdown";
-import type { ChatFile, ChatImage, ChatMessage, ChatSession, ChatToolCall, ChatVideo, LoadedInfo, ModelGroupView, ToolInfo } from "../types";
+import type { ChatFile, ChatImage, ChatMessage, ChatSession, ChatToolCall, ChatVideo, LoadedInfo, ModelGroupView, ToolInfo, VoiceInfo } from "../types";
 import {
   appendMessages,
   createSession,
@@ -21,6 +21,19 @@ import { setLive, useLive } from "../live";
 import { modelLabel } from "../lib";
 import { copyText, cx, formatBytes, formatDuration, uid } from "../lib";
 import { errText } from "./Models";
+
+/** Strip Markdown/code formatting so text-to-speech reads naturally. */
+function plainForSpeech(raw: string): string {
+  return raw
+    .replace(/```[\s\S]*?```/g, " code block ")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/[*_>#~|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 4000);
+}
 
 const MODEL_KEY = "meowai.selectedModel";
 const SETTINGS_KEY = "meowai.chatSettings";
@@ -203,15 +216,34 @@ async function grabVideoFrames(f: File): Promise<{ durationSec: number; poster: 
 
 interface ChatSettings {
   temperature: number;
+  /** Nucleus sampling cutoff (top_p). */
+  topP: number;
+  /** Top-K cutoff (0 = off). */
+  topK: number;
+  /** Repetition penalty for llama.cpp. */
+  repeatPenalty: number;
+  /** -1 = random seed each reply; a fixed number makes replies reproducible. */
+  seed: number;
   maxTokens: number;
   system: string;
   thinking: boolean;
   /** Let the model call MeowAI's internet, browser, computer and MCP tools. */
   agent: boolean;
+  /** Allow images and video frames (requires a vision projector on the model). */
+  vision: boolean;
+  /** System TTS voice name; empty = default. */
+  voice: string;
+  /** Speaking rate (words/min-ish passed to `say -r`). */
+  voiceRate: number;
+  /** Automatically read finished replies aloud. */
+  autoRead: boolean;
+  /** BCP-47 language for dictation. */
+  dictationLang: string;
 }
 
 const DEFAULT_SETTINGS: ChatSettings = {
-  temperature: 0.7, maxTokens: 1024, system: "", thinking: false, agent: true,
+  temperature: 0.7, topP: 0.95, topK: 40, repeatPenalty: 1.0, seed: -1, maxTokens: 1024, system: "",
+  thinking: false, agent: true, vision: true, voice: "", voiceRate: 185, autoRead: false, dictationLang: "en-US",
 };
 
 /** One-click system prompts, like the prompt library in LM Studio / Msty. */
@@ -231,10 +263,19 @@ function loadSettings(): ChatSettings {
     const p = JSON.parse(raw) as Partial<ChatSettings>;
     return {
       temperature: typeof p.temperature === "number" && p.temperature >= 0 && p.temperature <= 2 ? p.temperature : 0.7,
+      topP: typeof p.topP === "number" && p.topP >= 0.05 && p.topP <= 1 ? p.topP : 0.95,
+      topK: typeof p.topK === "number" && p.topK >= 0 && p.topK <= 200 ? Math.round(p.topK) : 40,
+      repeatPenalty: typeof p.repeatPenalty === "number" && p.repeatPenalty >= 0.5 && p.repeatPenalty <= 2 ? p.repeatPenalty : 1.0,
+      seed: typeof p.seed === "number" && Number.isFinite(p.seed) ? Math.max(-1, Math.min(2147483647, Math.round(p.seed))) : -1,
       maxTokens: typeof p.maxTokens === "number" && p.maxTokens >= 32 && p.maxTokens <= 32768 ? Math.round(p.maxTokens) : 1024,
       system: typeof p.system === "string" ? p.system.slice(0, 8000) : "",
       thinking: p.thinking === true,
       agent: p.agent !== false,
+      vision: p.vision !== false,
+      voice: typeof p.voice === "string" ? p.voice.slice(0, 60) : "",
+      voiceRate: typeof p.voiceRate === "number" && p.voiceRate >= 100 && p.voiceRate <= 300 ? Math.round(p.voiceRate) : 185,
+      autoRead: p.autoRead === true,
+      dictationLang: typeof p.dictationLang === "string" && p.dictationLang ? p.dictationLang.slice(0, 12) : "en-US",
     };
   } catch {
     return DEFAULT_SETTINGS;
@@ -328,6 +369,21 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   const [pendingImages, setPendingImages] = useState<ChatImage[]>([]);
   const [pendingVideos, setPendingVideos] = useState<ChatVideo[]>([]);
   const [readingFiles, setReadingFiles] = useState(false);
+  // Voice: system TTS voices, dictation state, and the message being read aloud.
+  const [voices, setVoices] = useState<VoiceInfo[]>([]);
+  const [ttsReady, setTtsReady] = useState(true);
+  const [whisperReady, setWhisperReady] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [interim, setInterim] = useState("");
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const recogRef = useRef<any>(null);
+  const mediaRecRef = useRef<MediaRecorder | null>(null);
+  const mediaChunksRef = useRef<Blob[]>([]);
+  const dictBaseRef = useRef("");
+  const dictFinalRef = useRef("");
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const speechIdRef = useRef<string | null>(null);
+  const speakNowRef = useRef<((text: string, id: string) => Promise<void>) | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -541,6 +597,44 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
    * internet / browser / computer tools and any enabled MCP tools, across up
    * to MAX_TOOL_ROUNDS rounds, before writing its final answer.
    */
+  useEffect(() => {
+    let alive = true;
+    api
+      .voices()
+      .then((v) => {
+        if (!alive) return;
+        setVoices(v.voices ?? []);
+        setTtsReady(!!v.tts);
+        setWhisperReady(!!v.whisper?.installed);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Stop audio / dictation when leaving the page.
+  useEffect(
+    () => () => {
+      try {
+        recogRef.current?.abort?.();
+      } catch {
+        /* ignore */
+      }
+      try {
+        audioRef.current?.pause();
+      } catch {
+        /* ignore */
+      }
+      try {
+        window.speechSynthesis?.cancel();
+      } catch {
+        /* ignore */
+      }
+    },
+    [],
+  );
+
   const runCompletion = useCallback(
     async (sid: string, assistantId: string, wire: ChatMessage[], targetModelId: string, cfg: ChatSettings) => {
       const abort = new AbortController();
@@ -640,6 +734,11 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
         const wantsVision = wire.some(
           (m) => (m.attachments?.length ?? 0) > 0 || (m.videos?.length ?? 0) > 0,
         );
+        if (wantsVision && !cfg.vision) {
+          throw new Error(
+            "Images and video frames are turned off in Chat settings. Open Chat settings and enable Vision to send media to a vision model.",
+          );
+        }
         if (wantsVision && !loadedNow?.vision) {
           ctx.openModel();
           throw new Error(
@@ -695,6 +794,10 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             {
               maxTokens: cfg.maxTokens,
               temperature: cfg.temperature,
+              topP: cfg.topP,
+              topK: cfg.topK,
+              repeatPenalty: cfg.repeatPenalty,
+              seed: cfg.seed,
               thinking: cfg.thinking,
               system: systemPrompt || undefined,
               tools: toolSchemas,
@@ -822,6 +925,10 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
           }),
           { persist: true },
         );
+        if (cfg.autoRead && content.trim() && !errorNote) {
+          const speakText = content;
+          window.setTimeout(() => void speakNowRef.current?.(speakText, assistantId), 120);
+        }
       } catch (e) {
         if (flushTimer !== null) window.clearTimeout(flushTimer);
         if (abort.signal.aborted) {
@@ -975,6 +1082,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
 
   const send = (preset?: string) => {
     if (getInflight()) return;
+    if (listening) stopDictation();
     const text = (preset ?? input).trim();
     if (!text) {
       setNotice("Type a message first.");
@@ -1167,6 +1275,256 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     setRenamingId(s.id);
     setDraftTitle(s.title);
   };
+
+  const stopSpeaking = useCallback(() => {
+    if (audioRef.current) {
+      try {
+        audioRef.current.pause();
+      } catch {
+        /* ignore */
+      }
+      audioRef.current = null;
+    }
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      /* ignore */
+    }
+    speechIdRef.current = null;
+    setSpeakingId(null);
+  }, []);
+
+  /** Fallback when the daemon TTS (macOS `say`) is unavailable: browser speech synthesis. */
+  const browserSpeak = useCallback(
+    (text: string, id: string) => {
+      if (!("speechSynthesis" in window)) {
+        ctx.toast("Voice playback isn't available in this browser.", "info");
+        if (speechIdRef.current === id) {
+          speechIdRef.current = null;
+          setSpeakingId(null);
+        }
+        return;
+      }
+      const u = new SpeechSynthesisUtterance(text.slice(0, 3000));
+      u.lang = "en-US";
+      u.rate = Math.min(2, Math.max(0.5, settings.voiceRate / 185));
+      u.onend = () => {
+        if (speechIdRef.current === id) {
+          speechIdRef.current = null;
+          setSpeakingId(null);
+        }
+      };
+      u.onerror = () => {
+        if (speechIdRef.current === id) {
+          speechIdRef.current = null;
+          setSpeakingId(null);
+        }
+      };
+      try {
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(u);
+      } catch {
+        if (speechIdRef.current === id) {
+          speechIdRef.current = null;
+          setSpeakingId(null);
+        }
+      }
+    },
+    [ctx, settings.voiceRate],
+  );
+
+  const speakNow = useCallback(
+    async (raw: string, id: string) => {
+      if (speechIdRef.current === id) {
+        stopSpeaking();
+        return;
+      }
+      stopSpeaking();
+      const text = plainForSpeech(raw);
+      if (!text) {
+        ctx.toast("Nothing to read aloud in this reply.", "info");
+        return;
+      }
+      speechIdRef.current = id;
+      setSpeakingId(id);
+      if (!ttsReady) {
+        browserSpeak(text, id);
+        return;
+      }
+      try {
+        const blob = await speakWav(text, settings.voice || undefined, settings.voiceRate);
+        if (speechIdRef.current !== id) return;
+        const url = URL.createObjectURL(blob);
+        const a = new Audio(url);
+        audioRef.current = a;
+        const done = () => {
+          URL.revokeObjectURL(url);
+          if (speechIdRef.current === id) {
+            speechIdRef.current = null;
+            setSpeakingId(null);
+          }
+        };
+        a.onended = done;
+        a.onerror = () => {
+          URL.revokeObjectURL(url);
+          if (speechIdRef.current === id) browserSpeak(text, id);
+        };
+        await a.play();
+      } catch {
+        if (speechIdRef.current === id) browserSpeak(text, id);
+      }
+    },
+    [browserSpeak, ctx, settings.voice, settings.voiceRate, stopSpeaking, ttsReady],
+  );
+
+  useEffect(() => {
+    speakNowRef.current = speakNow;
+  }, [speakNow]);
+
+  const stopDictation = useCallback(() => {
+    try {
+      recogRef.current?.stop?.();
+    } catch {
+      /* ignore */
+    }
+    recogRef.current = null;
+    try {
+      if (mediaRecRef.current && mediaRecRef.current.state !== "inactive") mediaRecRef.current.stop();
+    } catch {
+      /* ignore */
+    }
+    mediaRecRef.current = null;
+    setListening(false);
+    setInterim("");
+  }, []);
+
+  /** Mic button: live dictation via the browser's Speech Recognition, with a MediaRecorder → local whisper fallback. */
+  const toggleDictation = useCallback(async () => {
+    if (listening) {
+      stopDictation();
+      setNotice(null);
+      return;
+    }
+    if (!selected?.ready) {
+      ctx.toast(readyModels.length ? "Pick a ready model first." : "Download a model first — opening the Model Hub.", "info");
+      if (!readyModels.length) ctx.openModel();
+      return;
+    }
+    dictBaseRef.current = input;
+    dictFinalRef.current = "";
+    setInterim("");
+    const w = window as any;
+    const SR: any = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (SR) {
+      try {
+        const rec = new SR();
+        rec.lang = settings.dictationLang;
+        rec.continuous = false;
+        rec.interimResults = true;
+        rec.maxAlternatives = 1;
+        rec.onstart = () => {
+          setListening(true);
+          setNotice("Listening… speak now. Press the mic again to stop.");
+        };
+        rec.onresult = (ev: any) => {
+          let fin = "";
+          let inter = "";
+          for (let i = ev.resultIndex; i < ev.results.length; i++) {
+            const r = ev.results[i];
+            if (r.isFinal) fin += r[0].transcript;
+            else inter += r[0].transcript;
+          }
+          if (fin) dictFinalRef.current += fin;
+          const spoken = (dictFinalRef.current + inter).trim();
+          const joined = [dictBaseRef.current.trim(), spoken].filter(Boolean).join(" ");
+          setInput(joined);
+          setInterim(inter);
+          window.setTimeout(() => {
+            if (taRef.current) autoGrow(taRef.current);
+          }, 0);
+        };
+        rec.onerror = (ev: any) => {
+          const code = String(ev?.error || "error");
+          recogRef.current = null;
+          setListening(false);
+          setInterim("");
+          setNotice(null);
+          if (code === "aborted" || code === "no-speech") return;
+          ctx.toast(
+            `Dictation couldn't start (${code}). ${whisperReady ? "Check microphone permission." : ttsReady ? "Live speech recognition needs the web UI in Chrome or Edge, or a microphone permission on macOS; offline dictation needs whisper-cli." : "Try the web UI in Chrome or Edge."}`,
+            "info",
+          );
+        };
+        rec.onend = () => {
+          recogRef.current = null;
+          setListening(false);
+          setInterim("");
+          setNotice((n) => (n && n.startsWith("Listening") ? null : n));
+        };
+        recogRef.current = rec;
+        setListening(true);
+        setNotice("Listening… speak now. Press the mic again to stop.");
+        rec.start();
+        return;
+      } catch {
+        /* fall through to microphone recording */
+      }
+    }
+    // Fallback: record mic audio and transcribe on-device with whisper-cli via the daemon.
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      ctx.toast("Dictation isn't supported in this browser. Open the web UI in Chrome or Edge for live dictation.", "info");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mime =
+        ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((m) => MediaRecorder.isTypeSupported(m)) || "";
+      const mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+      mediaChunksRef.current = [];
+      mr.ondataavailable = (e) => {
+        if (e.data.size) mediaChunksRef.current.push(e.data);
+      };
+      mr.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        setListening(false);
+        setNotice(null);
+        const blob = new Blob(mediaChunksRef.current, { type: mime || "audio/webm" });
+        if (!blob.size) return;
+        try {
+          const dataUrl: string = await new Promise((resolve, reject) => {
+            const r = new FileReader();
+            r.onload = () => resolve(String(r.result || ""));
+            r.onerror = () => reject(new Error("could not read the recording"));
+            r.readAsDataURL(blob);
+          });
+          const lang = settings.dictationLang.split("-")[0];
+          const res = await api.transcribe(dataUrl, lang);
+          const txt = (res.text || "").trim();
+          if (!txt) {
+            ctx.toast("No speech was detected in the recording.", "info");
+            return;
+          }
+          setInput((prev) => [prev.trim(), txt].filter(Boolean).join(" "));
+          window.setTimeout(() => {
+            if (taRef.current) {
+              autoGrow(taRef.current);
+              taRef.current.focus();
+            }
+          }, 0);
+        } catch (e) {
+          ctx.toast(errText(e), "bad");
+        }
+      };
+      mr.start();
+      mediaRecRef.current = mr;
+      setListening(true);
+      setNotice("Recording… press the mic again to transcribe with whisper.");
+    } catch (e) {
+      setListening(false);
+      setNotice(null);
+      ctx.toast(`Microphone unavailable: ${errText(e)}`, "info");
+    }
+  }, [ctx, input, listening, readyModels, selected, settings.dictationLang, stopDictation, ttsReady, whisperReady]);
 
   const copyMsg = async (m: ChatMessage) => {
     const ok = await copyText(m.content);
@@ -1502,6 +1860,15 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             <div className="msg-foot">
               {metaBits.length ? <span className="msg-meta">{metaBits.join(" · ")}</span> : <span />}
               <div className="msg-actions">
+                {m.content ? (
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => void speakNow(m.content!, m.id)}
+                    title={speakingId === m.id ? "Stop reading aloud" : "Read this reply aloud"}
+                  >
+                    <Icon name={speakingId === m.id ? "stop" : "volume"} size={13} /> {speakingId === m.id ? "Stop" : "Read aloud"}
+                  </button>
+                ) : null}
                 {m.content ? (
                   <button className="btn ghost sm" onClick={() => void copyMsg(m)} title="Copy reply">
                     <Icon name="copy" size={13} /> Copy
@@ -1907,6 +2274,19 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                   </span>
                 </button>
                 <button
+                  className={cx("tool-pill", listening && "on rec")}
+                  onClick={() => void toggleDictation()}
+                  aria-pressed={listening}
+                  title={
+                    listening
+                      ? "Stop dictation"
+                      : "Dictate: speak and your words appear in the message (live speech recognition, or local whisper fallback)"
+                  }
+                >
+                  <Icon name="mic" size={14} />
+                  {listening ? "Listening…" : "Dictate"}
+                </button>
+                <button
                   className={cx("tool-pill", settingsOpen && "on")}
                   onClick={() => {
                     setSettingsOpen((v) => !v);
@@ -2009,14 +2389,161 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                     ))}
                   </div>
                 </div>
+                <div className="sampling-grid">
+                  <label className="field small">
+                    <span className="row between">
+                      <span>Top P</span>
+                      <span className="mono">{settings.topP.toFixed(2)}</span>
+                    </span>
+                    <input
+                      type="range"
+                      min={0.05}
+                      max={1}
+                      step={0.05}
+                      value={settings.topP}
+                      onChange={(e) => setSettings((s) => ({ ...s, topP: Number(e.target.value) }))}
+                      aria-label="Top P"
+                    />
+                  </label>
+                  <label className="field small">
+                    Top K
+                    <select
+                      className="input sm"
+                      value={settings.topK}
+                      onChange={(e) => setSettings((s) => ({ ...s, topK: Number(e.target.value) }))}
+                      aria-label="Top K"
+                    >
+                      {[0, 10, 20, 40, 64, 100].map((n) => (
+                        <option key={n} value={n}>
+                          {n === 0 ? "Off" : n}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field small">
+                    Repeat penalty
+                    <input
+                      className="input sm"
+                      type="number"
+                      min={0.5}
+                      max={2}
+                      step={0.05}
+                      value={settings.repeatPenalty}
+                      onChange={(e) => setSettings((s) => ({ ...s, repeatPenalty: Number(e.target.value) || 1 }))}
+                      aria-label="Repeat penalty"
+                    />
+                  </label>
+                  <label className="field small">
+                    Seed
+                    <input
+                      className="input sm"
+                      type="number"
+                      min={-1}
+                      max={2147483647}
+                      step={1}
+                      value={settings.seed}
+                      onChange={(e) => setSettings((s) => ({ ...s, seed: Math.max(-1, Math.round(Number(e.target.value) || -1)) }))}
+                      title="-1 = a new random seed for every reply; set a number for reproducible replies"
+                      aria-label="Seed"
+                    />
+                  </label>
+                </div>
+                <label className="check-row small" style={{ cursor: "pointer", marginTop: 2 }}>
+                  <input
+                    type="checkbox"
+                    checked={settings.vision}
+                    onChange={(e) => setSettings((s) => ({ ...s, vision: e.target.checked }))}
+                  />
+                  <span>Vision — allow images &amp; video frames (needs a projector: Model Hub → Add vision)</span>
+                </label>
+                <div className="voice-box">
+                  <div className="row between" style={{ gap: 8 }}>
+                    <b className="small">
+                      <Icon name="volume" size={13} /> Voice
+                    </b>
+                    <span className="tiny muted">
+                      {ttsReady ? "System voices (say) + browser fallback" : "Browser speech synthesis"}
+                      {whisperReady ? " · whisper ready" : ""}
+                    </span>
+                  </div>
+                  <div className="sampling-grid">
+                    <label className="field small">
+                      Read-aloud voice
+                      <select
+                        className="input sm"
+                        value={settings.voice}
+                        onChange={(e) => setSettings((s) => ({ ...s, voice: e.target.value }))}
+                        aria-label="Read-aloud voice"
+                      >
+                        <option value="">{ttsReady ? "Default (system)" : "Browser default"}</option>
+                        {voices.map((v) => (
+                          <option key={`${v.locale}-${v.name}`} value={v.name}>
+                            {v.name} · {v.locale}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="field small">
+                      <span className="row between">
+                        <span>Speaking rate</span>
+                        <span className="mono">{settings.voiceRate}</span>
+                      </span>
+                      <input
+                        type="range"
+                        min={110}
+                        max={280}
+                        step={5}
+                        value={settings.voiceRate}
+                        onChange={(e) => setSettings((s) => ({ ...s, voiceRate: Number(e.target.value) }))}
+                        aria-label="Speaking rate"
+                      />
+                    </label>
+                    <label className="field small">
+                      Dictation language
+                      <select
+                        className="input sm"
+                        value={settings.dictationLang}
+                        onChange={(e) => setSettings((s) => ({ ...s, dictationLang: e.target.value }))}
+                        aria-label="Dictation language"
+                      >
+                        {["en-US", "en-GB", "en-IN", "ur-PK", "hi-IN", "ar-SA", "es-ES", "fr-FR", "de-DE", "pt-BR", "zh-CN", "ja-JP"].map((l) => (
+                          <option key={l} value={l}>
+                            {l}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <label className="check-row small" style={{ cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={settings.autoRead}
+                      onChange={(e) => setSettings((s) => ({ ...s, autoRead: e.target.checked }))}
+                    />
+                    <span>Auto-read finished replies aloud</span>
+                  </label>
+                  {!whisperReady ? (
+                    <div className="tiny muted">
+                      Live dictation uses your browser&apos;s speech recognition (Chrome / Edge, or macOS with microphone + speech
+                      permission). Offline fallback needs <code>whisper-cli</code> in <code>~/.meowai/bin/whisper/</code>.
+                    </div>
+                  ) : null}
+                </div>
                 <div className="tiny muted">
-                  Tip: <b>Thinking</b> only affects reasoning models (Qwen3 / Qwen3.5 style). Other models ignore it.
+                  Tip: <b>Thinking</b> only affects reasoning models (Qwen3 / Qwen3.5 style). Other models ignore it. Top P / Top K /
+                  Repeat penalty / Seed are sent straight to llama.cpp.
                 </div>
               </div>
             ) : null}
           </div>
           <div className="composer-foot-note tiny muted">
             Runs locally with llama.cpp · prompts never leave this machine.
+            {listening ? (
+              <span className="live-note">
+                {" "}
+                · <span className="rec-dot" /> {interim ? `“${interim}”` : notice || "Listening…"}
+              </span>
+            ) : null}
             {live.pending ? (
               <span className="live-note">
                 {" "}
