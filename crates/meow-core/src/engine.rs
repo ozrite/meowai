@@ -21,6 +21,8 @@ use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::{Child, Command};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 
 use crate::{
     config::{resolve_llama_server, Config},
@@ -60,6 +62,9 @@ pub struct LoadedInfo {
     /// `dflash n=2` (draft head), or `ngram` (lookup speculation).
     #[serde(default)]
     pub spec: Option<String>,
+    /// Vision projector loaded for this launch (`--mmproj`), if any.
+    #[serde(default)]
+    pub vision: Option<String>,
 }
 
 pub struct ProxyResponse {
@@ -80,6 +85,9 @@ struct Loaded {
 
 struct EngineState {
     child: Option<Child>,
+    /// Tiny `meowd watchdog` companion that kills the llama-server process
+    /// group if this daemon disappears for any reason (crash, SIGKILL, force quit).
+    watchdog: Option<Child>,
     loaded: Option<Loaded>,
 }
 
@@ -111,6 +119,7 @@ impl Engine {
                 db,
                 state: tokio::sync::Mutex::new(EngineState {
                     child: None,
+                    watchdog: None,
                     loaded: None,
                 }),
                 http,
@@ -139,9 +148,9 @@ impl Engine {
 
     async fn unload_locked(&self, st: &mut EngineState) {
         if let Some(mut child) = st.child.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            terminate_child(&mut child).await;
         }
+        stop_watchdog(st).await;
         st.loaded = None;
         let _ = std::fs::remove_file(engine_state_path(&self.inner.config));
     }
@@ -332,6 +341,19 @@ impl Engine {
                 .then_with(|| a.0.cmp(&b.0))
         });
         let draft_head = drafts.into_iter().next();
+        // Optional multimodal projector (`mmproj`) lets a vision-capable model take images.
+        let mut projectors: Vec<(String, std::path::PathBuf)> = all_arts
+            .iter()
+            .filter(|a| a.kind == "projector" && a.status == STATUS_READY)
+            .filter_map(|a| {
+                cfg.safe_rel_path(&a.rel_path)
+                    .ok()
+                    .filter(|p| p.is_file())
+                    .map(|p| (a.filename.clone(), p))
+            })
+            .collect();
+        projectors.sort_by(|a, b| a.0.cmp(&b.0));
+        let projector = projectors.into_iter().next();
         let llama = resolve_llama_server(cfg).ok_or_else(|| {
             anyhow!(
                 "llama-server runtime was not found. Run scripts/meowai.sh runtime install or set MEOWAI_LLAMA_SERVER."
@@ -466,6 +488,25 @@ impl Engine {
                 }
             }
             let mut spec_label: Option<String> = None;
+            let mut vision_label: Option<String> = None;
+            // Multimodal projector (`--mmproj`): only on the first attempt; if
+            // llama-server rejects the projector/model pairing the retry falls
+            // back to text-only so chat keeps working.
+            if idx == 0 {
+                if let Some((name, path)) = &projector {
+                    spec.args.extend([
+                        "--mmproj".to_string(),
+                        path.display().to_string(),
+                    ]);
+                    spec.summary = format!("{} + vision", spec.summary);
+                    vision_label = Some(format!("vision ({name})"));
+                    tracing::info!(
+                        group = group_id,
+                        projector = %name,
+                        "multimodal projector enabled"
+                    );
+                }
+            }
             // Speculative decoding. Two measured profiles:
             //  - Stream Engine (big MoE, weights mostly on SSD): a small MTP/DFlash
             //    draft head on the GPU lifts decode ~25-70% depending on the task.
@@ -537,6 +578,28 @@ impl Engine {
             {
                 cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             }
+            // Put llama-server in its own process group and, on Linux, ask the
+            // kernel to SIGKILL it if this daemon dies. macOS has no PDEATHSIG,
+            // so a watchdog companion covers every platform (see below).
+            #[cfg(unix)]
+            unsafe {
+                let daemon_pid = std::process::id() as libc::pid_t;
+                cmd.pre_exec(move || {
+                    let _ = libc::setpgid(0, 0);
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = libc::prctl(
+                            libc::PR_SET_PDEATHSIG,
+                            libc::SIGKILL as libc::c_ulong,
+                        );
+                        if libc::getppid() != daemon_pid {
+                            libc::_exit(1);
+                        }
+                    }
+                    let _ = daemon_pid;
+                    Ok(())
+                });
+            }
 
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
@@ -546,6 +609,9 @@ impl Engine {
                 }
             };
             let pid = child.id();
+            // Companion watchdog: if this daemon vanishes, it kills the whole
+            // llama-server process group, then exits. Reaped on unload.
+            let mut watchdog = spawn_orphan_watchdog(pid);
 
             // Wait for /health, watching for early process exit.
             let deadline = tokio::time::Instant::now() + cfg.startup_timeout();
@@ -569,8 +635,8 @@ impl Engine {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             if !healthy {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                terminate_child(&mut child).await;
+                stop_watchdog_handle(&mut watchdog).await;
                 let tail = log_tail(&cfg.llama_log_path());
                 let reason = match exit_status {
                     Some(status) => format!("exited during startup ({status})"),
@@ -611,8 +677,10 @@ impl Engine {
                 streaming: spec.streaming,
                 cache_mib: spec.cache_mib,
                 spec: spec_label.clone(),
+                vision: vision_label.clone(),
             };
             st.child = Some(child);
+            st.watchdog = watchdog.take();
             st.loaded = Some(Loaded {
                 info: info.clone(),
                 last_used_epoch: Arc::new(AtomicU64::new(now_secs().max(0) as u64)),
@@ -846,11 +914,8 @@ fn write_engine_state(config: &Config, info: &LoadedInfo) {
 
 fn cleanup_stale_engine(config: &Config) {
     let path = engine_state_path(config);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    match serde_json::from_str::<EngineStateFile>(&text) {
-        Ok(state) => {
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(state) = serde_json::from_str::<EngineStateFile>(&text) {
             if pid_is_our_llama(state.pid, &state.group_id) {
                 tracing::warn!(
                     pid = state.pid,
@@ -859,12 +924,86 @@ fn cleanup_stale_engine(config: &Config) {
                 );
                 terminate_pid(state.pid);
             }
-            let _ = std::fs::remove_file(&path);
         }
-        Err(_) => {
-            let _ = std::fs::remove_file(&path);
-        }
+        let _ = std::fs::remove_file(&path);
     }
+    // Belt and braces: also reap any orphaned llama-server serving models
+    // from this home whose daemon parent is already gone (ppid 0 or 1).
+    let reaped = reap_orphaned_llamas(config);
+    if reaped > 0 {
+        tracing::warn!(count = reaped, "reaped untracked orphan llama-server process(es)");
+    }
+}
+
+/// Find llama-server processes that serve models from this home and were
+/// reparented to init/launchd (their daemon is gone), then kill them.
+pub fn reap_orphaned_llamas(config: &Config) -> usize {
+    #[cfg(unix)]
+    {
+        let home = std::fs::canonicalize(&config.home).unwrap_or_else(|_| config.home.clone());
+        let models = home.join("models");
+        let models = models.to_string_lossy();
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-axww", "-o", "pid=,ppid=,command="])
+            .output()
+        else {
+            return 0;
+        };
+        let mut killed = 0usize;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let Some((pid, ppid, cmd)) = split_ps_line(line) else {
+                continue;
+            };
+            if pid == std::process::id() || !process_is_orphan(ppid) {
+                continue;
+            }
+            if cmd_is_our_llama(cmd, &models) {
+                tracing::warn!(pid, "killing orphan llama-server (daemon parent gone)");
+                terminate_pid(pid);
+                killed += 1;
+            }
+        }
+        killed
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        0
+    }
+}
+
+/// Parse one `ps -o pid=,ppid=,command=` line.
+fn split_ps_line(line: &str) -> Option<(u32, u32, &str)> {
+    let mut rest = line.trim_start();
+    let end = rest.find(char::is_whitespace)?;
+    let pid: u32 = rest[..end].parse().ok()?;
+    rest = rest[end..].trim_start();
+    let end = rest.find(char::is_whitespace)?;
+    let ppid: u32 = rest[..end].parse().ok()?;
+    Some((pid, ppid, rest[end..].trim_start()))
+}
+
+/// A process reparented to init/launchd has no daemon watching it any more.
+fn process_is_orphan(ppid: u32) -> bool {
+    ppid <= 1
+}
+
+/// True when a process command line is a llama-server invoked with `--model`
+/// inside `models_dir` (`<home>/models`). Guard against PID reuse and against
+/// touching a different MeowAI home's processes.
+pub fn cmd_is_our_llama(cmd: &str, models_dir: &str) -> bool {
+    if !cmd.contains("llama-server") || !cmd.contains("--model ") {
+        return false;
+    }
+    let Some(pos) = cmd.find(models_dir) else {
+        return false;
+    };
+    let rest = &cmd[pos + models_dir.len()..];
+    rest.is_empty()
+        || rest.starts_with('/')
+        || rest.starts_with(' ')
+        || rest.starts_with('"')
+        || rest.starts_with('\'')
 }
 
 #[cfg(unix)]
@@ -884,28 +1023,66 @@ fn pid_is_our_llama(pid: u32, group_id: &str) -> bool {
     cmd.contains("llama-server") && cmd.contains(group_id)
 }
 
+/// True when `pid` names a live (or not-yet-reaped) process.
 #[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .map(|s| s.success())
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
         .unwrap_or(false)
 }
 
+/// Signal `pid` and its process group (every llama-server runs as its own
+/// group leader via `setpgid(0, 0)`). ESRCH is harmless.
+#[cfg(unix)]
+fn signal_group(pid: u32, sig: libc::c_int) {
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), sig);
+        libc::kill(pid as libc::pid_t, sig);
+    }
+}
+
+/// Graceful-then-forced kill of a stray llama-server and its process group.
 #[cfg(unix)]
 fn terminate_pid(pid: u32) {
-    let _ = std::process::Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status();
-    for _ in 0..20 {
+    if !process_alive(pid) {
+        return;
+    }
+    signal_group(pid, libc::SIGTERM);
+    for _ in 0..18 {
         std::thread::sleep(Duration::from_millis(100));
-        if !pid_alive(pid) {
-            return;
+        if !process_alive(pid) {
+            break;
         }
     }
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
+    if process_alive(pid) {
+        signal_group(pid, libc::SIGKILL);
+    }
+}
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
         .status();
 }
 
@@ -914,5 +1091,131 @@ fn pid_is_our_llama(_pid: u32, _group_id: &str) -> bool {
     false
 }
 
-#[cfg(not(unix))]
-fn terminate_pid(_pid: u32) {}
+// ---- orphan-proof lifecycle ------------------------------------------------
+
+/// Spawn a companion watchdog (`this_exe watchdog --parent <daemon> --target
+/// <llama>`) that kills the llama-server process group if this daemon dies
+/// for any reason: crash, panic, SIGKILL, OOM or force quit. macOS has no
+/// PDEATHSIG, so this makes orphaned models impossible on every platform.
+fn spawn_orphan_watchdog(llama_pid: Option<u32>) -> Option<Child> {
+    let target = llama_pid?;
+    let exe = std::env::current_exe().ok()?;
+    let parent = std::process::id();
+    let mut cmd = Command::new(exe);
+    cmd.arg("watchdog")
+        .arg("--parent")
+        .arg(parent.to_string())
+        .arg("--target")
+        .arg(target.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.spawn() {
+        Ok(child) => Some(child),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "could not spawn orphan watchdog (graceful unload still kills llama-server)"
+            );
+            None
+        }
+    }
+}
+
+async fn stop_watchdog_handle(watchdog: &mut Option<Child>) {
+    if let Some(mut w) = watchdog.take() {
+        let _ = w.kill().await;
+        let _ = w.wait().await;
+    }
+}
+
+async fn stop_watchdog(st: &mut EngineState) {
+    stop_watchdog_handle(&mut st.watchdog).await;
+}
+
+/// SIGTERM the llama-server process group, wait up to 2.5s, then SIGKILL the
+/// group and reap the child so nothing lingers.
+async fn terminate_child(child: &mut Child) {
+    let pid = child.id();
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        signal_group(pid, libc::SIGTERM);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        loop {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                signal_group(pid, libc::SIGKILL);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+/// Watchdog loop: `meowd watchdog --parent <pid> --target <pid>`. Exits once
+/// either process is gone; if the daemon parent vanished while the model is
+/// still alive, kills the model's process group first.
+pub fn run_watchdog(parent: u32, target: u32) {
+    if parent == 0 || target == 0 || parent == target {
+        return;
+    }
+    loop {
+        if !process_alive(parent) {
+            tracing::warn!(parent, target, "daemon parent gone: killing orphan llama-server");
+            terminate_pid(target);
+            break;
+        }
+        if !process_alive(target) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_matching_requires_our_home_and_model_flag() {
+        let home = "/Users/me/.meowai/models";
+        let ours = "/Users/me/.meowai/bin/llama/llama-server --model /Users/me/.meowai/models/repo/file.gguf --port 1";
+        assert!(cmd_is_our_llama(ours, home));
+        let other_home = "/Users/me/.meowai-test/bin/llama/llama-server --model /Users/me/.meowai-test/models/repo/file.gguf";
+        assert!(!cmd_is_our_llama(other_home, home));
+        let no_model_flag = "/Users/me/.meowai/bin/llama/llama-server --host 127.0.0.1 --port 1";
+        assert!(!cmd_is_our_llama(no_model_flag, home));
+        let unrelated = "python train.py --model /Users/me/.meowai/models/x";
+        assert!(!cmd_is_our_llama(unrelated, home));
+    }
+
+    #[test]
+    fn ps_line_parsing() {
+        let (pid, ppid, cmd) = split_ps_line(" 1234  1 /usr/bin/llama-server --model /a/models/x").unwrap();
+        assert_eq!((pid, ppid), (1234, 1));
+        assert!(cmd.starts_with("/usr/bin/llama-server"));
+        assert!(split_ps_line("garbage").is_none());
+    }
+
+    #[test]
+    fn orphan_parent_rule() {
+        assert!(process_is_orphan(0));
+        assert!(process_is_orphan(1));
+        assert!(!process_is_orphan(std::process::id()));
+    }
+
+    #[test]
+    fn process_alive_checks_real_and_bogus_pids() {
+        assert!(process_alive(std::process::id()));
+        assert!(!process_alive(0));
+        assert!(!process_alive(999_999_999));
+    }
+}

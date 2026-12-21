@@ -163,6 +163,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/models/resume", post(resume_models))
         .route("/api/models/draft", post(model_draft))
         .route("/api/models/draft/remove", post(model_draft_remove))
+        .route("/api/models/projector", post(model_projector))
+        .route("/api/models/projector/remove", post(model_projector_remove))
         .route("/api/hub/presets", get(hub_presets))
         .route("/api/hub/search", get(hub_search))
         .route("/api/hub/model", get(hub_model))
@@ -537,6 +539,8 @@ struct ModelGroupView {
     primary_file: Option<String>,
     files: Vec<ModelFileView>,
     draft: Option<DraftView>,
+    /// Multimodal projector (`mmproj`) attached to this group for image input.
+    projector: Option<DraftView>,
     created_at: i64,
     updated_at: i64,
 }
@@ -571,8 +575,9 @@ fn build_group_views(state: &AppState, loaded: &Option<LoadedInfo>) -> Vec<Model
     let all = state.db.list_artifacts(None).unwrap_or_default();
     let mut groups: BTreeMap<String, Vec<Artifact>> = BTreeMap::new();
     let mut draft_groups: BTreeMap<String, Vec<Artifact>> = BTreeMap::new();
+    let mut projector_groups: BTreeMap<String, Vec<Artifact>> = BTreeMap::new();
     for a in all {
-        if a.kind != "model" && a.kind != "draft" {
+        if a.kind != "model" && a.kind != "draft" && a.kind != "projector" {
             continue;
         }
         let gid = a
@@ -581,6 +586,8 @@ fn build_group_views(state: &AppState, loaded: &Option<LoadedInfo>) -> Vec<Model
             .unwrap_or_else(|| inventory::stable_id("mdl_", &format!("local::{}", a.rel_path)));
         if a.kind == "draft" {
             draft_groups.entry(gid).or_default().push(a);
+        } else if a.kind == "projector" {
+            projector_groups.entry(gid).or_default().push(a);
         } else {
             groups.entry(gid).or_default().push(a);
         }
@@ -689,6 +696,39 @@ fn build_group_views(state: &AppState, loaded: &Option<LoadedInfo>) -> Vec<Model
                 progress: dprogress,
             })
         });
+        let projector = projector_groups.remove(&group_id).and_then(|mut ps| {
+            ps.sort_by(|a, b| {
+                a.group_order
+                    .cmp(&b.group_order)
+                    .then_with(|| a.filename.cmp(&b.filename))
+            });
+            let p = ps.into_iter().next()?;
+            let total = p.expected_bytes.unwrap_or(p.downloaded_bytes);
+            let done = if p.status == STATUS_READY {
+                total
+            } else {
+                p.downloaded_bytes
+            };
+            let pprogress = if total == 0 {
+                if p.status == STATUS_READY { 1.0 } else { 0.0 }
+            } else {
+                (done as f64 / total as f64).clamp(0.0, 1.0)
+            };
+            Some(DraftView {
+                id: p.id.clone(),
+                label: p
+                    .variant
+                    .clone()
+                    .unwrap_or_else(|| "Vision projector".to_string()),
+                filename: p.filename.clone(),
+                kind: "projector".to_string(),
+                size: p.expected_bytes,
+                downloaded_bytes: p.downloaded_bytes,
+                status: p.status.clone(),
+                error: p.error.clone(),
+                progress: pprogress,
+            })
+        });
         out.push(ModelGroupView {
             group_id: group_id.clone(),
             name,
@@ -724,6 +764,7 @@ fn build_group_views(state: &AppState, loaded: &Option<LoadedInfo>) -> Vec<Model
                 })
                 .collect(),
             draft,
+            projector,
             created_at: files.first().map(|a| a.created_at).unwrap_or(0),
             updated_at: files.iter().map(|a| a.updated_at).max().unwrap_or(0),
         });
@@ -905,6 +946,61 @@ async fn model_draft_remove(
     Ok(Json(json!({ "removed": removed, "groupId": gid })))
 }
 
+/// Fetch the repository's multimodal projector (`mmproj`) for an installed model group.
+async fn model_projector(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+    Json(req): Json<DraftRequest>,
+) -> ApiResult<Json<Value>> {
+    require(&auth, "models:download")?;
+    let gid = req.group_id.trim();
+    let model_art = state
+        .db
+        .find_artifacts_by_group(gid)
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .find(|a| a.kind == "model")
+        .ok_or_else(|| ApiError::not_found("model not found"))?;
+    let repo_id = model_art.repo_id.clone().ok_or_else(|| {
+        ApiError::bad(
+            "This model was added locally and has no Hugging Face repository to fetch a vision projector from.",
+        )
+    })?;
+    let hw = state.live_hardware();
+    let wanted = req
+        .filename
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (filename, started) = state
+        .hub
+        .start_projector_download(&repo_id, gid, wanted, &hw)
+        .await
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok(Json(
+        json!({ "groupId": gid, "filename": filename, "started": started }),
+    ))
+}
+
+async fn model_projector_remove(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+    Json(req): Json<GroupRequest>,
+) -> ApiResult<Json<Value>> {
+    require(&auth, "models:download")?;
+    let gid = req.group_id.trim();
+    if let Some(l) = state.engine.loaded().await {
+        if l.group_id == gid {
+            return Err(ApiError::bad(
+                "Unload the model before removing its vision projector.",
+            ));
+        }
+    }
+    let removed =
+        inventory::remove_projectors(&state.config, &state.db, gid).map_err(ApiError::internal)?;
+    Ok(Json(json!({ "removed": removed, "groupId": gid })))
+}
+
 // ---- Hub ------------------------------------------------------------------
 
 async fn hub_presets() -> Json<Vec<HubPreset>> {
@@ -979,6 +1075,9 @@ struct DownloadRequest {
     /// Also fetch the repository's best speculative draft head (MTP / DFlash) when available.
     #[serde(default)]
     with_draft: bool,
+    /// Also fetch the repository's multimodal projector (`mmproj`) for image input when available.
+    #[serde(default)]
+    with_projector: bool,
 }
 
 async fn hub_download(
@@ -995,6 +1094,7 @@ async fn hub_download(
             req.variant_key.trim(),
             &hw,
             req.with_draft,
+            req.with_projector,
         )
         .await
         .map_err(|e| ApiError::bad(e.to_string()))?;
@@ -1502,6 +1602,11 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
     .context("HTTP server error")?;
     // Tier down the model process on exit so no orphan llama-server stays alive.
     shutdown_state.engine.unload().await;
+    // Last line of defence: sweep any orphaned llama-server for this home.
+    let reaped = crate::engine::reap_orphaned_llamas(&shutdown_state.config);
+    if reaped > 0 {
+        tracing::warn!(count = reaped, "reaped stray llama-server during shutdown");
+    }
     Ok(())
 }
 
@@ -1519,9 +1624,29 @@ async fn shutdown_signal() {
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
+    // Desktop lifecycle: the Tauri shell passes MEOWAI_PARENT_PID. If the
+    // shell disappears for any reason (crash, SIGKILL, force quit), the
+    // daemon stops serving and unloads its model instead of lingering.
+    let parent_gone = async {
+        let parent = std::env::var("MEOWAI_PARENT_PID")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        let Some(parent) = parent else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        loop {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if !crate::engine::process_alive(parent) {
+                tracing::warn!(parent, "desktop parent exited; shutting down daemon");
+                break;
+            }
+        }
+    };
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+        _ = parent_gone => {},
     }
 }
 

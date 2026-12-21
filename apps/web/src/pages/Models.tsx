@@ -97,6 +97,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [withDraft, setWithDraft] = useState(true);
+  const [withProjector, setWithProjector] = useState(true);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [confirmDelete, setConfirmDelete] = useState<ModelGroupView | null>(null);
   const [speeds, setSpeeds] = useState<Record<string, number>>({});
@@ -187,6 +188,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
       const d = await api.hubModel(repoId, force);
       setDetail(d);
       setWithDraft(true);
+      setWithProjector(true);
       setSelectedKey(pickVariant(d.variants, modelsRef.current, d.recommendedVariantKey));
     } catch (e) {
       ctx.toast(errText(e), "bad");
@@ -210,6 +212,30 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
       }
       await api.getDraft(m.groupId, head.filename);
       ctx.toast(`Fetching ${head.label} (${formatBytes(head.size)}). Faster decoding starts after the next load.`, "ok");
+    } catch (e) {
+      ctx.toast(errText(e), "bad");
+    } finally {
+      setBusy(null);
+      await refresh();
+      void ctx.refresh();
+    }
+  };
+
+  const addProjector = async (m: ModelGroupView) => {
+    if (!m.repoId) {
+      ctx.toast("This model has no Hugging Face repo to fetch a vision projector from.", "info");
+      return;
+    }
+    setBusy(`projadd-${m.groupId}`);
+    try {
+      const d = await api.hubModel(m.repoId);
+      const proj = d.projectors?.[0];
+      if (!proj) {
+        ctx.toast("No multimodal projector (mmproj) is published for this repo — it is text-only.", "info");
+        return;
+      }
+      await api.getProjector(m.groupId, proj.filename);
+      ctx.toast(`Fetching ${proj.label} (${formatBytes(proj.size)}). Image input works after the next load.`, "ok");
     } catch (e) {
       ctx.toast(errText(e), "bad");
     } finally {
@@ -412,7 +438,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                       className="btn ghost sm"
                       onClick={() => setExpanded((e) => ({ ...e, [m.groupId]: !e[m.groupId] }))}
                     >
-                      {filesOpen ? "Hide files" : `Files (${m.files.length + (m.draft ? 1 : 0)})`}
+                      {filesOpen ? "Hide files" : `Files (${m.files.length + (m.draft ? 1 : 0) + (m.projector ? 1 : 0)})`}
                     </button>
                     <button
                       className="btn ghost sm danger"
@@ -478,6 +504,62 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                     ) : null
                   ) : null}
 
+                  {m.ready ? (
+                    m.projector ? (
+                      <div className="draft-row vision-row">
+                        {m.projector.status === "ready" ? (
+                          <>
+                            <span className="pill ok">
+                              <Icon name="globe" size={11} /> {m.projector.label || "Vision projector"} ready
+                            </span>
+                            <span className="tiny muted">Images and video frames work on the next chat turn.</span>
+                            <button
+                              className="btn ghost sm"
+                              disabled={isBusy || m.loaded}
+                              title={m.loaded ? "Unload the model before removing its vision projector" : "Remove the vision projector from disk"}
+                              onClick={() => run(`projrm-${m.groupId}`, () => api.removeProjector(m.groupId), "Vision projector removed.")}
+                            >
+                              Remove vision
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <span className="pill warn">
+                              <Icon name="globe" size={11} /> Vision projector{" "}
+                              {m.projector.status === "downloading" || m.projector.status === "verifying"
+                                ? `${Math.round(m.projector.progress * 100)}%`
+                                : m.projector.status}
+                            </span>
+                            <span className="tiny muted">
+                              {formatBytes(m.projector.downloadedBytes)} / {formatBytes(m.projector.size)}
+                            </span>
+                            {m.projector.status !== "downloading" && m.projector.status !== "verifying" ? (
+                              <button
+                                className="btn ghost sm"
+                                disabled={isBusy}
+                                onClick={() => run(`projdl-${m.groupId}`, () => api.getProjector(m.groupId, m.projector!.filename), "Resuming vision projector download.")}
+                              >
+                                Resume vision
+                              </button>
+                            ) : null}
+                          </>
+                        )}
+                      </div>
+                    ) : m.repoId ? (
+                      <div className="draft-row vision-row">
+                        <button
+                          className="btn ghost sm"
+                          disabled={isBusy}
+                          title="Fetch this repo's multimodal projector (mmproj) so the model can read images and video frames"
+                          onClick={() => void addProjector(m)}
+                        >
+                          <Icon name="globe" size={13} /> {busy === `projadd-${m.groupId}` ? "Checking…" : "Add vision"}
+                        </button>
+                        <span className="tiny muted">Optional vision projector (mmproj) — lets you attach images and video frames.</span>
+                      </div>
+                    ) : null
+                  ) : null}
+
                   {filesOpen ? (
                     <div className="model-files">
                       {m.files.map((f) => (
@@ -505,6 +587,20 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                           <div className="tiny muted">
                             {formatBytes(m.draft.downloadedBytes)} / {formatBytes(m.draft.size)} · {m.draft.status}
                             {m.draft.error ? ` · ${m.draft.error}` : ""}
+                          </div>
+                        </div>
+                      ) : null}
+                      {m.projector ? (
+                        <div className="f" key={m.projector.id}>
+                          <div className="row between" style={{ gap: 8 }}>
+                            <span className="ellipsis mono small" title={m.projector.filename}>
+                              {m.projector.filename} · vision projector
+                            </span>
+                            <span className={cx("dot-status", m.projector.status)} title={m.projector.status} />
+                          </div>
+                          <div className="tiny muted">
+                            {formatBytes(m.projector.downloadedBytes)} / {formatBytes(m.projector.size)} · {m.projector.status}
+                            {m.projector.error ? ` · ${m.projector.error}` : ""}
                           </div>
                         </div>
                       ) : null}
@@ -739,7 +835,7 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
                   existing={findGroup(models, selectedVariant.groupId)}
                   busy={busy}
                   onDownload={() => {
-                    run(`hubdl-${selectedVariant.groupId}`, () => api.download(detail.repoId, selectedVariant.key, withDraft && (detail.draftHeads?.length ?? 0) > 0), "Download started. You can close this window — progress stays visible in the library.");
+                    run(`hubdl-${selectedVariant.groupId}`, () => api.download(detail.repoId, selectedVariant.key, withDraft && (detail.draftHeads?.length ?? 0) > 0, withProjector && (detail.projectors?.length ?? 0) > 0), "Download started. You can close this window — progress stays visible in the library.");
                     setDetail(null);
                   }}
                   onResume={(groupId) => run(`resume-${groupId}`, () => api.resumeModel(groupId), "Resuming download.")}
@@ -812,6 +908,15 @@ export default function ModelsPage({ ctx }: { ctx: AppCtx }) {
               <span>
                 <b>Add {detail.draftHeads[0].label}</b> ({formatBytes(detail.draftHeads[0].size)}) — speculative decoding for about
                 +25% faster replies on the Stream Engine. Downloaded with the model; optional.
+              </span>
+            </label>
+          ) : null}
+          {detail.projectors && detail.projectors.length > 0 ? (
+            <label className="draft-opt">
+              <input type="checkbox" checked={withProjector} onChange={(e) => setWithProjector(e.target.checked)} />
+              <span>
+                <b>Add {detail.projectors[0].label}</b> ({formatBytes(detail.projectors[0].size)}) — multimodal projector so this
+                model can read images and video frames. Downloaded with the model; optional.
               </span>
             </label>
           ) : null}

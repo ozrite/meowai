@@ -193,6 +193,9 @@ fn spawn_daemon() -> Option<Child> {
     cmd.arg("serve")
         .env("MEOWAI_BIND", &addr)
         .env("MEOWAI_HOME", &home)
+        // Tie the daemon's lifetime to this desktop process: if the app dies
+        // for any reason, meowd shuts down and unloads its model.
+        .env("MEOWAI_PARENT_PID", std::process::id().to_string())
         .stdin(Stdio::null());
     // Keep daemon logs in the single MeowAI home so problems are diagnosable.
     let log_path = home.join("logs").join("meowd.log");
@@ -236,23 +239,103 @@ fn spawn_daemon() -> Option<Child> {
 fn stop_daemon(daemon: &Daemon) {
     if let Ok(mut guard) = daemon.0.lock() {
         if let Some(mut child) = guard.take() {
+            let pid = child.id();
             // Ask the daemon to shut down gracefully so it unloads llama-server
-            // and leaves no orphan process behind; escalate if it does not exit.
+            // and leaves no orphan process behind; give it up to 8s, then
+            // escalate. The daemon's own watchdog kills the model even if the
+            // daemon is SIGKILLed, and the sweep below is the final net.
             #[cfg(unix)]
             {
                 let _ = Command::new("kill")
-                    .args(["-TERM", &child.id().to_string()])
+                    .args(["-TERM", &pid.to_string()])
                     .status();
-                for _ in 0..50 {
+                for _ in 0..80 {
                     if let Ok(Some(_)) = child.try_wait() {
-                        return;
+                        break;
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
             let _ = child.kill();
             let _ = child.wait();
+            #[cfg(windows)]
+            {
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .status();
+            }
+            // Final safety net: reap any llama-server still serving models
+            // from this home (e.g. daemon force-killed mid-unload).
+            reap_llama_leftovers(&meowai_home());
         }
+    }
+}
+
+/// Kill any llama-server process still serving models from this MeowAI home.
+/// Called after the daemon is gone so the desktop app can never leave a
+/// memory-holding orphan behind, no matter how the daemon exited.
+fn reap_llama_leftovers(home: &Path) {
+    #[cfg(unix)]
+    {
+        let models = fs::canonicalize(home)
+            .unwrap_or_else(|_| home.to_path_buf())
+            .join("models");
+        let models = models.to_string_lossy().to_string();
+        let Ok(out) = Command::new("ps")
+            .args(["-axww", "-o", "pid=,command="])
+            .output()
+        else {
+            return;
+        };
+        let mut targets: Vec<u32> = Vec::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let line = line.trim_start();
+            let Some(end) = line.find(char::is_whitespace) else {
+                continue;
+            };
+            let Ok(pid) = line[..end].parse::<u32>() else {
+                continue;
+            };
+            let cmd = line[end..].trim_start();
+            if pid == std::process::id() || !cmd.contains("llama-server") || !cmd.contains("--model ") {
+                continue;
+            }
+            let Some(pos) = cmd.find(&models) else {
+                continue;
+            };
+            let after = &cmd[pos + models.len()..];
+            let boundary = after.is_empty() || after.starts_with('/') || after.starts_with(' ');
+            if boundary {
+                targets.push(pid);
+            }
+        }
+        for pid in targets {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            for _ in 0..12 {
+                let alive = Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .status();
+        }
+        let _ = fs::remove_file(home.join("run").join("engine.json"));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
     }
 }
 

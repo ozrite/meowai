@@ -85,6 +85,19 @@ pub struct HubModelDetail {
     /// Downloading one lets the engine decode Stream models noticeably faster.
     #[serde(default)]
     pub draft_heads: Vec<DraftHead>,
+    /// Optional multimodal projector (`mmproj-*.gguf`) that unlocks image input.
+    #[serde(default)]
+    pub projectors: Vec<Projector>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Projector {
+    pub filename: String,
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+    pub label: String,
+    pub quant: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -634,6 +647,7 @@ impl Hub {
         variant_key: &str,
         hardware: &HardwareSnapshot,
         with_draft: bool,
+        with_projector: bool,
     ) -> Result<(String, bool)> {
         let detail = self.model_detail(repo_id, hardware).await?;
         let variant = detail
@@ -687,6 +701,11 @@ impl Hub {
         if with_draft {
             if let Some(head) = detail.draft_heads.first() {
                 self.save_draft_artifact(repo_id, &variant.group_id, head, 1000, now)?;
+            }
+        }
+        if with_projector {
+            if let Some(proj) = detail.projectors.first() {
+                self.save_projector_artifact(repo_id, &variant.group_id, proj, 1001, now)?;
             }
         }
         let started = self.spawn_worker(variant.group_id.clone());
@@ -770,6 +789,85 @@ impl Hub {
         self.save_draft_artifact(repo_id, group_id, head, 1000, now_secs())?;
         let started = self.spawn_worker(group_id.to_string());
         Ok((head.filename.clone(), started))
+    }
+
+    /// Fetch the best multimodal projector (`mmproj`) for an already-known model group.
+    pub async fn start_projector_download(
+        &self,
+        repo_id: &str,
+        group_id: &str,
+        filename: Option<&str>,
+        hardware: &HardwareSnapshot,
+    ) -> Result<(String, bool)> {
+        let detail = self.model_detail(repo_id, hardware).await?;
+        let proj = match filename {
+            Some(f) => detail
+                .projectors
+                .iter()
+                .find(|p| p.filename == f)
+                .ok_or_else(|| anyhow!("'{f}' is not a vision projector published by {repo_id}"))?,
+            None => detail
+                .projectors
+                .first()
+                .ok_or_else(|| anyhow!("{repo_id} does not publish a multimodal projector (mmproj)"))?,
+        };
+        if self.db.find_artifacts_by_group(group_id)?.is_empty() {
+            return Err(anyhow!("model group not found"));
+        }
+        self.save_projector_artifact(repo_id, group_id, proj, 1001, now_secs())?;
+        let started = self.spawn_worker(group_id.to_string());
+        Ok((proj.filename.clone(), started))
+    }
+
+    fn save_projector_artifact(
+        &self,
+        repo_id: &str,
+        group_id: &str,
+        proj: &Projector,
+        order: i32,
+        now: i64,
+    ) -> Result<()> {
+        validate_filename(&proj.filename)?;
+        let id = stable_id("art_", &format!("{repo_id}::{}", proj.filename));
+        let existing = self.db.get_artifact(&id)?;
+        let artifact = Artifact {
+            id,
+            kind: "projector".into(),
+            source: "hub".into(),
+            repo_id: Some(repo_id.to_string()),
+            filename: proj.filename.clone(),
+            name: repo_id.to_string(),
+            rel_path: format!("models/{}/{}", repo_id, proj.filename),
+            url: format!(
+                "{}/{}/resolve/main/{}?download=true",
+                self.endpoint,
+                Self::encode_path(repo_id),
+                Self::encode_path(&proj.filename)
+            ),
+            expected_bytes: proj.size,
+            downloaded_bytes: existing.as_ref().map(|e| e.downloaded_bytes).unwrap_or(0),
+            sha256: proj.sha256.clone(),
+            status: if existing
+                .as_ref()
+                .map(|e| e.status == STATUS_READY)
+                .unwrap_or(false)
+            {
+                STATUS_READY.to_string()
+            } else {
+                STATUS_PENDING.to_string()
+            },
+            error: None,
+            group_id: Some(group_id.to_string()),
+            group_order: order,
+            shard_index: None,
+            shard_total: None,
+            variant: Some(proj.label.clone()),
+            created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+            updated_at: now,
+            completed_at: existing.as_ref().and_then(|e| e.completed_at),
+        };
+        self.db.save_artifact(&artifact)?;
+        Ok(())
     }
 
     /// Resume a previously interrupted/failed group using its stored artifacts.
@@ -1730,6 +1828,7 @@ pub fn build_model_detail(
     let tags = value_strings(body.get("tags"));
     let mut files: Vec<HubFile> = Vec::new();
     let mut drafts: Vec<DraftHead> = Vec::new();
+    let mut projectors: Vec<Projector> = Vec::new();
     let mut total_repo_bytes = 0u64;
     if let Some(siblings) = body.get("siblings").and_then(Value::as_array) {
         for s in siblings {
@@ -1753,6 +1852,10 @@ pub fn build_model_detail(
                 .map(str::to_string);
             if let Some(sz) = size {
                 total_repo_bytes = total_repo_bytes.saturating_add(sz);
+            }
+            if let Some(proj) = projector_from(&filename, size, sha256.clone()) {
+                projectors.push(proj);
+                continue;
             }
             if let Some(head) = draft_head_from(&filename, size, sha256.clone()) {
                 drafts.push(head);
@@ -1887,6 +1990,17 @@ pub fn build_model_detail(
         recommended_variant_key,
         variants,
         draft_heads: drafts,
+        projectors: {
+            let mut ps = projectors;
+            ps.sort_by(|a, b| {
+                projector_rank(a.quant.as_deref())
+                    .cmp(&projector_rank(b.quant.as_deref()))
+                    .then_with(|| a.size.unwrap_or(u64::MAX).cmp(&b.size.unwrap_or(u64::MAX)))
+                    .then_with(|| a.filename.cmp(&b.filename))
+            });
+            ps.dedup_by(|a, b| a.filename == b.filename);
+            ps
+        },
         tags,
         repo_id: repo_id.to_string(),
     }
@@ -2034,6 +2148,39 @@ fn draft_head_from(filename: &str, size: Option<u64>, sha256: Option<String>) ->
         label,
         quant,
     })
+}
+
+/// Multimodal projector (`mmproj` / `projector`) GGUF published for vision input.
+fn projector_from(filename: &str, size: Option<u64>, sha256: Option<String>) -> Option<Projector> {
+    let lower = filename.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") {
+        return None;
+    }
+    let base = filename.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    if !(base.contains("mmproj") || base.contains("projector")) {
+        return None;
+    }
+    let quant = ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K", "Q4_K_M", "Q4_K", "BF16", "F16", "F32"]
+        .iter()
+        .find(|q| base.contains(&q.to_ascii_lowercase()))
+        .map(|q| q.to_string());
+    let qtxt = quant.clone().unwrap_or_else(|| "GGUF".into());
+    Some(Projector {
+        filename: filename.to_string(),
+        size,
+        sha256,
+        label: format!("Vision projector {qtxt}"),
+        quant,
+    })
+}
+
+fn projector_rank(q: Option<&str>) -> u8 {
+    match q.unwrap_or("") {
+        "Q8_0" => 10,
+        "BF16" | "F16" => 20,
+        "F32" => 30,
+        _ => 40,
+    }
 }
 
 fn draft_quant_rank(q: Option<&str>) -> u8 {

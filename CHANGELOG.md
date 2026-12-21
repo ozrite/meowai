@@ -2,6 +2,21 @@
 
 All notable changes to MeowAI are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] — 2026-12-21
+
+The "vision, video & zero orphans" release.
+
+### Added
+- **Images and video frames in Chat.** Attach photos (PNG/JPEG/WebP/GIF/BMP, up to 4, 8 MB each) or video clips (MP4/WebM/MOV, up to 2, 40 MB each). Video frames are sampled on-device (up to 4 timeline frames) into compact JPEG thumbnails and sent with your question as OpenAI-style multimodal `image_url` content. Bubbles show thumbnails and a `▶ Video` poster; composer chips can be removed before sending; Markdown export lists images/videos.
+- **Vision projectors (`mmproj`).** `GET /api/hub/model` now lists `projectors` ranked by quant (`Vision projector Q8_0`, …). Endpoints `POST /api/models/projector` and `POST /api/models/projector/remove` download/remove a ledger-tracked `projector` artifact for a model group. Engine launches `llama-server` with `--mmproj <path>` (only on attempt 1; if llama.cpp rejects the projector the load retries text-only automatically), and `LoadedInfo.vision` / `GET /api/models` `projector` expose it. Model Hub cards gain a Vision row (`Add vision` / progress / `Remove vision`); the repo modal has an "Add vision projector" checkbox and download passes `withProjector`.
+- **PDF and DOCX documents.** `.pdf` text is extracted locally with pdf.js (up to 60 pages) and `.docx` with fflate (reads `word/document.xml`) — both stay 100% on-device and follow the existing retrieval/trimming budgets.
+- **Guardrail + live badge.** Attaching media to a text-only running model tells you to use Model Hub → Add vision (and opens it) instead of an opaque engine error; the selector shows `vision (mmproj-….gguf)` when a projector is loaded.
+- **Orphan-proof engine lifecycle.** Every `llama-server` gets a companion watchdog (`meowd watchdog --parent <daemon> --target <llama>`) that kills it if the daemon vanishes — even on `kill -9`. `run/engine.json` records the live PID/port; on boot the daemon reaps stale recorded servers and any untracked llama-server from its own runtime. The desktop shell passes `MEOWAI_PARENT_PID`, waits for graceful daemon shutdown on exit and sweeps leftovers; authenticated `POST /api/shutdown` gives CLI/tests a clean path. Verified with hard-kill, parent-death and full app-quit tests (zero leftover processes).
+
+### Changed
+- Chat attachment limits and accept list now include PDF, DOCX, images and video.
+- Version 0.5.0 across daemon, CLI, web UI, desktop shell and installers; landing page updated with the vision/media card and screenshot.
+
 ## [0.4.0] — 2026-12-21
 
 The "bring your own documents + runs everywhere" release.

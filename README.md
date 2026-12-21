@@ -38,7 +38,7 @@ MeowAI is a complete local inference studio — think *LM Studio / Unsloth Studi
 
 Created and maintained by **[Asad Rashid (@ozrite)](https://github.com/ozrite)** · MIT licensed · no telemetry · no paywall.
 
-> **Status: v0.4.0.** Local document attachments in Chat (text/Markdown/code/CSV/JSON with on-device excerpt retrieval), machine-aware Hub search, prompt presets, edit-and-resend, chat duplicate/export, KV cache reuse, lossless speculative decoding (MTP/DFlash draft heads + n-gram), Stream Engine, Fit Engine, parallel resumable downloads, API gateway, agent tools, MCP, web UI and the packaged desktop app are implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
+> **Status: v0.5.0.** Local document, image and video-frame attachments in Chat (PDF & DOCX text extraction, vision projectors), an orphan-proof process lifecycle (watchdog, parent-death detection, boot sweep), lossless speculative decoding (MTP/DFlash draft heads + n-gram boost), Stream Engine, Fit Engine, machine-aware Hub search, parallel resumable downloads, an OpenAI-compatible API gateway, agent tools, MCP, the web UI and the packaged desktop app — implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
 
 ---
 
@@ -76,6 +76,19 @@ When a sparse-MoE model is too large to keep resident but fits on disk, MeowAI s
 - **Never traps you**: any startup failure falls back to the standard profile automatically. Toggle with `MEOWAI_STREAM=off`; tune with `MEOWAI_STREAM_MIB` / `MEOWAI_STREAM_CTX`.
 - **Lossless speculative decoding**: if the model repo publishes MTP or DFlash draft heads, MeowAI discovers them (`draftHeads`), downloads the best one as a ledger-tracked `draft` artifact in the model group (`Add speed boost` in Model Hub), and launches `--spec-type draft-mtp --spec-draft-n-max 4` (DFlash fallback `n-max 2`). Resident GPU models automatically get n-gram speculation (`--spec-type ngram-simple,ngram-cache`, `MEOWAI_SPEC_NGRAM=off` to disable). Measured on Qwen4-35B-A3B + Stream Engine: **+27% average decode, +69% on copy-heavy output**; resident 4B copy-heavy **+175%**. Details in [docs/stream-engine.md](docs/stream-engine.md#speculative-decoding--draft-heads--n-gram).
 
+### 🖼 Vision & media in Chat
+
+- **Images & video frames.** Attach photos (PNG/JPEG/WebP/GIF/BMP, up to 4 per message, 8 MB each) or video clips (MP4/WebM/MOV, up to 2, 40 MB each). Up to 4 timeline frames are sampled on-device into compact JPEG thumbnails and sent to a vision-capable model as multimodal `image_url` content — the video file itself is never uploaded.
+- **Vision projectors (`mmproj`).** Repos publish multimodal projectors next to the GGUF weights. `GET /api/hub/model` lists them as `projectors` (ranked by quant); Model Hub cards have a **Vision** row (`Add vision` / progress / `Remove vision`) and the repo modal has an "Add vision projector" checkbox (`withProjector`). The projector is a ledger-tracked `projector` artifact; the engine passes `--mmproj <path>` and automatically falls back to text-only if llama.cpp rejects it. `LoadedInfo.vision` and the selector badge show when vision is active.
+- **PDF & Word.** `.pdf` text is extracted locally with pdf.js (up to 60 pages) and `.docx` with fflate — 100% on-device, with the same trimming and keyword-retrieval budgets as other documents (6 docs, 4 MB each).
+- **Honest guard.** Attaching an image or video to a running text-only model tells you to use Model Hub → **Add vision** instead of failing opaquely.
+
+### 🧹 Orphan-proof engine lifecycle
+
+- **Watchdog + parent death.** Every `llama-server` runs with a companion watchdog (`meowd watchdog --parent <daemon-pid> --target <llama-pid>`) that kills the server the moment the daemon disappears — even on `kill -9`. The daemon records its live PID/port in `run/engine.json`, exposes authenticated `POST /api/shutdown` for clean stops, and honors `MEOWAI_PARENT_PID` (the desktop shell passes its PID) to shut down when the app dies.
+- **Boot sweep.** On startup the daemon reaps any `llama-server` recorded in a stale `run/engine.json` and any untracked process launched from its own `llama-server` binary — orphans from crashes, force-quits or older builds never linger.
+- **Verified.** `osascript -e 'quit app "MeowAI"'` with a model loaded leaves **zero** `llama-server` / `meowd` / app processes; `kill -9 <meowd>` and parent-death tests both cleaned up within 1–2 s.
+
 ### 🎛 Fit Engine — know before you download
 - Uses RAM, available RAM, GPU/VRAM (NVIDIA, Apple unified, AMD/Intel), free disk, and GGUF metadata (architecture, layers, expert counts, KV-per-token).
 - Returns tier, headline, human-readable reasoning, recommended context, and disk-space need per variant.
@@ -109,6 +122,8 @@ SQLite (WAL) ledger for every artifact, API key, and extension. Status machine:
 Scopes: `chat`, `models:read`, `models:download`, `extensions`, `admin`. Keys (`mk_…`) are Argon2id-hashed, shown once, revocable; last use is recorded. The desktop session key is loopback-protected in `run/local-api-key` (0600). `model: "auto"` (or a group id, filename, repo or keyword) loads a local model on demand.
 
 ### 🎨 Studio UI
+
+- **Rich attachments in Chat:** paperclip in the composer attaches documents (text, Markdown, code, CSV/JSON, PDF, DOCX), images and videos; thumbnails and frame chips show in the composer and bubbles, and Markdown exports list them.
 React 19 + Vite + strict TypeScript, no UI framework bloat:
 - Chat with streaming markdown, collapsible *Thinking* (reasoning), tool-step cards, model loading/running animation, live token/s, per-message stats, copy, regenerate, Stop.
 - Chat history rail: rename (pencil or double-click), duplicate, delete with confirmation, search; export any chat as Markdown.
@@ -117,7 +132,7 @@ React 19 + Vite + strict TypeScript, no UI framework bloat:
 - Model Hub, API Keys, Extensions, Storage & Health (doctor + one-click repair + ledger), Settings.
 - **Six hand-tuned themes** (Unsloth-inspired default, Amethyst, Ocean, Jade, Ember, Sakura) × light/dark, `⌘/Ctrl + J` toggles mode.
 - Accessible: keyboard paths, focus management, labels, reduced-motion-safe animations, responsive drawer on small windows.
-- Screenshots: [Chat](site/assets/chat.jpg) · [Model Hub](site/assets/model-hub.jpg) · [Storage & Health](site/assets/storage-health.jpg) · [Settings](site/assets/settings.jpg) · [Extensions](site/assets/extensions.jpg)
+- Screenshots: [Chat](site/assets/chat.jpg), [vision & media](site/assets/vision-media.jpg) · [Model Hub](site/assets/model-hub.jpg) · [Storage & Health](site/assets/storage-health.jpg) · [Settings](site/assets/settings.jpg) · [Extensions](site/assets/extensions.jpg)
 
 ### 🖥 Desktop app + web UI + CLI
 - **Tauri v2** shell bundles the `meowd` sidecar, web UI, and the llama.cpp runtime (`b13515`). First launch unpacks the runtime into `~/.meowai/bin/llama` (keeping the single-root rule), starts the daemon, and shows the app. No runtime installed on your machine is touched.

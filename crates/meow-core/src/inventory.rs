@@ -124,7 +124,7 @@ pub fn stats_of(artifacts: &[Artifact], config: &Config) -> InventoryStats {
         if a.kind == "model" {
             stats.model_count += 1;
         }
-        if a.kind == "model" || a.kind == "draft" {
+        if a.kind == "model" || a.kind == "draft" || a.kind == "projector" {
             if a.status == STATUS_READY {
                 let path = config.home.join(&a.rel_path);
                 let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -211,7 +211,7 @@ pub fn reconcile_with_active(
         // An in-flight download worker owns this record and its `.part` file.
         // Reconciling it here would wrongly mark it interrupted and overwrite
         // the live progress that the worker is reporting.
-        if (a.kind == "model" || a.kind == "draft")
+        if (a.kind == "model" || a.kind == "draft" || a.kind == "projector")
             && a.group_id
                 .as_ref()
                 .map(|g| active_groups.contains(g))
@@ -228,7 +228,7 @@ pub fn reconcile_with_active(
             .filter(|m| m.is_file())
             .map(|m| m.len());
 
-        if a.kind == "model" || a.kind == "draft" {
+        if a.kind == "model" || a.kind == "draft" || a.kind == "projector" {
             match a.status.as_str() {
                 STATUS_READY => {
                     if let Some(len) = final_len {
@@ -330,6 +330,7 @@ pub fn reconcile_with_active(
     let before = db.list_artifacts(Some("model"))?;
     let mut tracked_artifacts = before.clone();
     tracked_artifacts.extend(db.list_artifacts(Some("draft"))?);
+    tracked_artifacts.extend(db.list_artifacts(Some("projector"))?);
     let tracked: HashSet<String> = tracked_artifacts.iter().map(|a| a.rel_path.clone()).collect();
     let mut untracked: BTreeMap<String, Vec<(String, String, u64)>> = BTreeMap::new();
     collect_untracked_models(&config.models_dir(), "models", &tracked, &mut untracked, 0);
@@ -517,7 +518,7 @@ pub fn remove_model_group(config: &Config, db: &Db, group_id: &str) -> Result<Ve
     }
     let mut removed = Vec::new();
     for a in artifacts {
-        if a.kind != "model" && a.kind != "draft" {
+        if a.kind != "model" && a.kind != "draft" && a.kind != "projector" {
             anyhow::bail!("artifact '{}' is not a model", a.filename);
         }
         // Only files inside the MeowAI root may be removed; never follow outside paths.
@@ -586,6 +587,40 @@ pub fn remove_draft_heads(config: &Config, db: &Db, group_id: &str) -> Result<Ve
     Ok(removed)
 }
 
+/// Remove multimodal projector artifacts (kind "projector") from a model group, keeping the model.
+pub fn remove_projectors(config: &Config, db: &Db, group_id: &str) -> Result<Vec<String>> {
+    let artifacts = db.find_artifacts_by_group(group_id)?;
+    let mut removed = Vec::new();
+    for a in artifacts.into_iter().filter(|a| a.kind == "projector") {
+        let final_path = config.safe_rel_path(&a.rel_path)?;
+        if final_path.exists() {
+            fs::remove_file(&final_path)
+                .with_context(|| format!("removing {}", final_path.display()))?;
+        }
+        let part = config.downloads_dir().join(format!("{}.part", a.id));
+        if part.exists() {
+            let _ = fs::remove_file(&part);
+        }
+        let part_state = config.downloads_dir().join(format!("{}.part.json", a.id));
+        if part_state.exists() {
+            let _ = fs::remove_file(&part_state);
+        }
+        db.delete_artifact(&a.id)?;
+        let mut parent = final_path.parent().map(Path::to_path_buf);
+        while let Some(dir) = parent {
+            if dir == config.models_dir() || !dir.starts_with(config.models_dir()) {
+                break;
+            }
+            if fs::remove_dir(&dir).is_err() {
+                break;
+            }
+            parent = dir.parent().map(Path::to_path_buf);
+        }
+        removed.push(a.filename);
+    }
+    Ok(removed)
+}
+
 /// Walk `models/` recursively collecting `.gguf` files missing from `tracked`.
 fn collect_untracked_models(
     dir: &Path,
@@ -621,7 +656,12 @@ fn collect_untracked_models(
             );
             continue;
         }
-        if !meta.is_file() || !name.to_ascii_lowercase().ends_with(".gguf") {
+        let lname = name.to_ascii_lowercase();
+        if !meta.is_file()
+            || !lname.ends_with(".gguf")
+            || lname.contains("mmproj")
+            || lname.contains("projector")
+        {
             continue;
         }
         let rel = format!("{rel_prefix}/{name}");

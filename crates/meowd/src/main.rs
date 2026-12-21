@@ -23,6 +23,7 @@ async fn main() -> Result<()> {
         None | Some("serve") => serve_cmd().await,
         Some("doctor") => doctor_cmd(),
         Some("key") => key_cmd(args.collect()),
+        Some("watchdog") => watchdog_cmd(args.collect()),
         Some("presets") => {
             println!("{}", serde_json::to_string_pretty(&presets())?);
             Ok(())
@@ -54,6 +55,29 @@ fn print_help() {
     println!(
         "MeowAI daemon {VERSION}\n\nUSAGE:\n  meowd [serve]                 start the local daemon\n  meowd doctor                  reconcile the ledger and print health\n  meowd key local               print the local desktop API key (if bootstrap enabled)\n  meowd presets                 print curated model hub presets\n  meowd --version\n\nENVIRONMENT:\n  MEOWAI_HOME                   single MeowAI root (default ~/.meowai)\n  MEOWAI_BIND                   listen address (default 127.0.0.1:18787)\n  MEOWAI_LLAMA_SERVER           explicit llama-server binary\n  MEOWAI_LLAMA                 deprecated alias handled by scripts\n  HF_TOKEN                      optional Hugging Face token for gated repos\n  MEOWAI_IDLE_UNLOAD_SECS       unload after idle (default 900, 0 disables)\n"
     );
+}
+
+/// Internal safety companion: `meowd watchdog --parent <pid> --target <pid>`.
+/// Kills the model's process group if the daemon parent disappears, so no
+/// llama-server is ever orphaned (crash, SIGKILL, force quit).
+fn watchdog_cmd(args: Vec<String>) -> Result<()> {
+    let mut parent: Option<u32> = None;
+    let mut target: Option<u32> = None;
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--parent" => parent = it.next().and_then(|v| v.parse().ok()),
+            "--target" => target = it.next().and_then(|v| v.parse().ok()),
+            _ => {}
+        }
+    }
+    match (parent, target) {
+        (Some(p), Some(t)) => {
+            meow_core::engine::run_watchdog(p, t);
+            Ok(())
+        }
+        _ => anyhow::bail!("usage: meowd watchdog --parent <pid> --target <pid>"),
+    }
 }
 
 fn doctor_cmd() -> Result<()> {

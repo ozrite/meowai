@@ -297,8 +297,9 @@ cmd_stop() {
     done
   fi
   if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
-    ok "MeowAI is not running"
     rm -f "$HOME_DIR/run/meowd.pid"
+    reap_orphan_llamas
+    ok "MeowAI is not running"
     return 0
   fi
   kill -TERM "$pid" 2>/dev/null || true
@@ -306,7 +307,32 @@ cmd_stop() {
   while [ "$i" -lt 80 ] && kill -0 "$pid" 2>/dev/null; do sleep 0.25; i=$((i+1)); done
   if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
   rm -f "$HOME_DIR/run/meowd.pid"
+  reap_orphan_llamas
   ok "MeowAI stopped (model unloaded)"
+}
+
+# Kill any llama-server still serving models from this MeowAI home whose
+# daemon is gone (orphaned after a crash, force-kill or app force-quit).
+reap_orphan_llamas() {
+  local home_real models pid ppid rest
+  home_real="$(cd "$HOME_DIR" 2>/dev/null && pwd -P || echo "$HOME_DIR")"
+  models="$home_real/models"
+  ps -axww -o pid=,ppid=,command= 2>/dev/null | while read -r pid ppid rest; do
+    [ -n "$pid" ] || continue
+    case "$ppid" in 0|1) ;; *) continue ;; esac
+    case "$rest" in *llama-server*) ;; *) continue ;; esac
+    case "$rest" in *"--model "*"$models"*) ;; *) continue ;; esac
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  sleep 1
+  ps -axww -o pid=,ppid=,command= 2>/dev/null | while read -r pid ppid rest; do
+    [ -n "$pid" ] || continue
+    case "$ppid" in 0|1) ;; *) continue ;; esac
+    case "$rest" in *llama-server*) ;; *) continue ;; esac
+    case "$rest" in *"--model "*"$models"*) ;; *) continue ;; esac
+    kill -KILL "$pid" 2>/dev/null || true
+  done
+  rm -f "$HOME_DIR/run/engine.json"
 }
 
 cmd_status() {

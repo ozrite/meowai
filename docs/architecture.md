@@ -156,3 +156,14 @@ renderer that builds React nodes (no raw HTML injection).
 `apps/desktop` is a Tauri 2 wrapper: it starts `meowd`, shows the built web UI
 in a native window, and stops the daemon on exit. The same UI also runs in any
 browser against a running daemon.
+
+## Zero-orphan process lifecycle
+
+A local inference daemon must never outlive the app as a hidden memory hog. MeowAI enforces this at four layers:
+
+1. **Watchdog companion** — after spawning `llama-server` the engine spawns `meowd watchdog --parent <daemon-pid> --target <llama-pid>` (a separate tiny process). It polls the parent; if the daemon dies for any reason (including `SIGKILL`), it sends `SIGKILL` to `llama-server` and exits. When the target exits normally the watchdog notices and exits too.
+2. **Ledger of live processes** — `run/engine.json` holds `{pid, llama_pid, port, group_id, started_at}` while a model is loaded. It is removed on clean unload; a stale file after a crash is evidence for the next boot.
+3. **Boot sweep** — on startup `engine::reap_orphans` kills any live `llama-server` recorded in `run/engine.json` (verifying its argv mentions the group id before signalling), then scans `ps` for processes launched from *this* home's `llama-server` binary that are not owned by a live watchdog/daemon pair and terminates them. This also cleans up orphans left by old builds.
+4. **Graceful paths + desktop shell** — `POST /api/shutdown` (authenticated) and `SIGTERM`/`SIGINT` run `engine.unload()` before exit. The Tauri shell passes `MEOWAI_PARENT_PID=<shell pid>`; the daemon polls it every 700 ms and shuts down cleanly when the app dies. On quit the shell sends `SIGTERM`, waits up to 5 s for `meowd` to exit (it unloads the model), then escalates and finally sweeps for any leftover `llama-server` tied to the home.
+
+Verified: `kill -9 <meowd>` with Qwen4 loaded removed `llama-server` + watchdog within 1.6 s; killing the parent of `meowd` produced a clean engine.json-removed shutdown in <1 s; quitting the installed app with a model loaded left zero `llama-server`, `meowd` or app processes.

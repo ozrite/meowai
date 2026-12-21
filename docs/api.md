@@ -23,11 +23,13 @@ Default base: `http://127.0.0.1:18787`. All `/api/*` and `/v1/*` requests need
 | POST | `/api/models/resume` | models:download | `{groupId?}` → `{started: string[]}` |
 | POST | `/api/models/draft` | models:download | `{groupId, filename?}` → `{filename, started}` — download/attach the best (or a specific) MTP/DFlash draft head for a Hub model |
 | POST | `/api/models/draft/remove` | admin | `{groupId}` → `{removed}` — remove the attached draft head (artifact + file) |
+| POST | `/api/models/projector` | `models:download` | `{groupId, filename?}` → `{filename, started}` — download/attach a multimodal `mmproj` projector for images & video frames |
+| POST | `/api/models/projector/remove` | `admin` | `{groupId}` → `{removed}` — remove the attached projector artifact and file (refused while loaded) |
 | POST | `/api/models/delete` | admin | `{groupId}` → `{removed: true}` |
 | GET | `/api/hub/presets` | models:read | curated repos (`HubPreset[]`) |
 | GET | `/api/hub/search?q=&limit=&uncensoredOnly=&recommended=&sortByFit=` | models:read | `{items, query, recommendedCount, machine}` — each item carries machine `fit`, best variant, `recommended`, `suitability`, `recommendation` |
 | GET | `/api/hub/model?repoId=&refresh=` | models:read | quant variants with per-machine `fit`, `recommendedVariantKey`, `draftHeads` |
-| POST | `/api/hub/download` | models:download | `{repoId, variantKey, withDraft?}` → `{groupId, started}` |
+| POST | `/api/hub/download` | models:download | `{repoId, variantKey, withDraft?, withProjector?}` → `{groupId, started}` |
 | POST | `/api/hub/cancel` | models:download | `{groupId}` → `{cancelled}` (partial data kept) |
 | GET | `/api/inventory` | any | artifacts, stats, orphan partials, incomplete groups |
 | GET | `/api/doctor` | any | checks, reconcile summary, stats |

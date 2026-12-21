@@ -122,6 +122,10 @@ Resident 4B (`Qwen3.5-4B Q4_K_M`, fits fully): n-gram combo gave prose 17.3
 (= baseline), code 20.0 (+1%), copy 53.8 (+175%). The active boost is shown
 in Chat (`loaded.spec`: `mtp n=4`, `dflash n=2`, or `ngram`).
 
+## Vision projector (`--mmproj`)
+
+A multimodal projector (an `mmproj` GGUF) rides alongside the language model: the daemon downloads it into the model's group as a ledger-tracked `projector` artifact, and `engine.rs` appends `--mmproj <abs path>` **on the first launch attempt only**. If llama.cpp refuses the projector/model pairing, the retry omits it so text chat still loads. `LoadedInfo.vision` reports `vision (<file>.gguf)` and Chat shows `vision (…)` under the model selector. Projector files are ranked by quant (Q8_0 → Q6_K → Q5_K_M → Q4_K_M → BF16/F16 → F32). Verified with Qwen3.5 4B + `mmproj-Q8_0`: a 16×16 blue square + "What color is the square?" answered `Blue` at temp 0.
+
 ## Roadmap — beyond the llama.cpp launch profile
 
 These are the kernel-level improvements that need a compiled fork of

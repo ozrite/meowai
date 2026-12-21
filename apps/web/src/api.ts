@@ -1,6 +1,6 @@
 import type {
-  Artifact, Bootstrap, ChatFile, ChatMessage, DoctorReport, Extension, HubModelDetail, HubPreset,
-  HubSearchResponse, Inventory, ModelGroupView, Overview, PublicKey, Settings, ToolCallResponse, ToolInfo,
+  Artifact, Bootstrap, ChatFile, ChatImage, ChatMessage, DoctorReport, Extension, HubModelDetail, HubPreset,
+  HubSearchResponse, Inventory, LoadedInfo, ModelGroupView, Overview, PublicKey, Settings, ToolCallResponse, ToolInfo,
 } from './types';
 
 const KEY_STORAGE = 'meowai.apiKey';
@@ -91,17 +91,17 @@ export const api = {
     ),
   hubModel: (repoId: string, refresh = false) =>
     request<HubModelDetail>(`/api/hub/model?repoId=${encodeURIComponent(repoId)}${refresh ? '&refresh=1' : ''}`),
-  download: (repoId: string, variantKey: string, withDraft = false) =>
+  download: (repoId: string, variantKey: string, withDraft = false, withProjector = false) =>
     request<{ groupId: string; started: boolean }>('/api/hub/download', {
       method: 'POST',
-      body: JSON.stringify({ repoId, variantKey, withDraft }),
+      body: JSON.stringify({ repoId, variantKey, withDraft, withProjector }),
     }),
   cancelDownload: (groupId: string) =>
     request<{ cancelled: boolean }>('/api/hub/cancel', { method: 'POST', body: JSON.stringify({ groupId }) }),
 
   models: () => request<{ models: ModelGroupView[] }>('/api/models'),
   load: (groupId: string, contextSize?: number) =>
-    request<{ loaded: unknown }>('/api/models/load', {
+    request<{ loaded: LoadedInfo | null }>('/api/models/load', {
       method: 'POST',
       body: JSON.stringify(contextSize ? { groupId, contextSize } : { groupId }),
     }),
@@ -117,6 +117,16 @@ export const api = {
     }),
   removeDraft: (groupId: string) =>
     request<{ removed: string[]; groupId: string }>('/api/models/draft/remove', {
+      method: 'POST',
+      body: JSON.stringify({ groupId }),
+    }),
+  getProjector: (groupId: string, filename?: string) =>
+    request<{ groupId: string; filename: string; started: boolean }>('/api/models/projector', {
+      method: 'POST',
+      body: JSON.stringify(filename ? { groupId, filename } : { groupId }),
+    }),
+  removeProjector: (groupId: string) =>
+    request<{ removed: string[]; groupId: string }>('/api/models/projector/remove', {
       method: 'POST',
       body: JSON.stringify({ groupId }),
     }),
@@ -298,10 +308,39 @@ export async function streamChat(
     }
     if (m.role === 'user') {
       const latest = m === messages[messages.length - 1];
-      built.push({
-        role: 'user',
-        content: m.files?.length ? userContentWithFiles(m, latest ? 12000 : 2500) : m.content,
-      });
+      let text = m.files?.length ? userContentWithFiles(m, latest ? 12000 : 2500) : m.content;
+      const videos = m.videos ?? [];
+      const images: ChatImage[] = [
+        ...(m.attachments ?? []),
+        ...videos.flatMap((v) =>
+          (v.frameData ?? []).map((fr, i, all) => ({
+            name: v.name,
+            mime: 'image/jpeg',
+            dataUrl: fr.dataUrl,
+            note: `frame ${i + 1}/${all.length} at ${fr.t.toFixed(1)}s`,
+          })),
+        ),
+      ];
+      if (videos.length) {
+        text += `\n\n[The user attached local video: ${videos
+          .map((v) => `${v.name}${v.durationSec ? ` (${v.durationSec.toFixed(1)}s)` : ''}`)
+          .join(', ')}. The following images are sampled frames in time order — describe the motion/sequence using them.]`;
+      }
+      if (images.length) {
+        built.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: text || 'Look at the attached image(s).' },
+            ...images.map((a) => ({
+              type: 'image_url',
+              image_url: { url: a.dataUrl },
+              ...(a.note ? { note: a.note } : {}),
+            })),
+          ],
+        });
+      } else {
+        built.push({ role: 'user', content: text });
+      }
     } else {
       built.push({ role: m.role, content: m.content });
     }

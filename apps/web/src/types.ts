@@ -99,6 +99,35 @@ export interface DraftHead {
   quant: string | null;
 }
 
+export interface Projector {
+  filename: string;
+  size: number | null;
+  sha256: string | null;
+  label: string;
+  quant: string | null;
+}
+
+export interface ChatImage {
+  name: string;
+  mime: string;
+  /** Small data URL kept in this browser and sent only to your local model. */
+  dataUrl: string;
+  /** e.g. "frame @ 2.4s" for video frames */
+  note?: string;
+}
+
+export interface ChatVideo {
+  name: string;
+  size: number;
+  /** Number of sampled frames (first + middle + last) sent with the request. */
+  frames: number;
+  durationSec?: number;
+  /** Poster frame shown in the chat bubble. */
+  poster?: string;
+  /** Sampled frames as JPEG data URLs, sent to a vision-capable model. */
+  frameData?: { dataUrl: string; t: number }[];
+}
+
 export interface ModelGroupView {
   groupId: string;
   name: string;
@@ -117,6 +146,8 @@ export interface ModelGroupView {
   primaryFile: string | null;
   files: ModelFileView[];
   draft?: DraftView | null;
+  /** Multimodal projector (`mmproj`) for image / video-frame input. */
+  projector?: DraftView | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -141,6 +172,8 @@ export interface LoadedInfo {
   cacheMib?: number | null;
   /** Active speculative decoding mode, e.g. "mtp n=4", "dflash n=2" or "ngram". */
   spec?: string | null;
+  /** Multimodal projector loaded (`--mmproj`), e.g. "vision (mmproj-F16.gguf)". */
+  vision?: string | null;
 }
 
 export interface DownloadProgress {
@@ -254,6 +287,8 @@ export interface HubModelDetail {
   variants: HubVariant[];
   recommendedVariantKey?: string | null;
   draftHeads?: DraftHead[];
+  /** Multimodal projectors (`mmproj`) published in this repo. */
+  projectors?: Projector[];
 }
 
 export interface PublicKey {
@@ -428,8 +463,12 @@ export interface ChatMessage {
   error?: string;
   model?: string;
   createdAt: number;
-  /** Local documents attached to a user message (text/Markdown/code/CSV/JSON). */
+  /** Local documents attached to a user message (text/PDF/DOCX/XLSX/CSV/code). */
   files?: ChatFile[];
+  /** Images (and video frames) attached to a user message. */
+  attachments?: ChatImage[];
+  /** Source video summaries for attached frame grids. */
+  videos?: ChatVideo[];
   stats?: {
     promptTokens?: number;
     completionTokens?: number;
@@ -437,7 +476,6 @@ export interface ChatMessage {
     tokPerSec?: number;
     firstTokenMs?: number;
   };
-  attachments?: { name: string; mime: string; dataUrl: string }[];
 }
 
 export interface ChatSession {

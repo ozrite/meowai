@@ -852,3 +852,13 @@ body { font-size: 13.5px; -webkit-font-smoothing: antialiased; }
 .attach-list{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
 .msg.user .attach-list .attach-chip{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.22);color:inherit}
 .msg.user .attach-list .attach-chip em{color:inherit;opacity:.75}
+
+/* ---- media attachments (images / video posters) in chat bubbles & composer ---- */
+.attach-media { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.media-thumb { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 92px; height: 72px; border-radius: 10px; overflow: hidden; border: 1px solid rgba(255, 255, 255, .28); background: rgba(0, 0, 0, .25); color: inherit; text-decoration: none; flex: none; }
+.media-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.media-thumb:hover { border-color: rgba(255, 255, 255, .7); }
+.media-video { width: 108px; }
+.media-badge { position: absolute; left: 4px; bottom: 4px; display: inline-flex; align-items: center; gap: 3px; font-size: 9.5px; font-weight: 700; letter-spacing: .02em; padding: 2px 5px; border-radius: 6px; background: rgba(0, 0, 0, .62); color: #fff; }
+.attach-row .media-chip { padding-left: 3px; }
+.chip-thumb { width: 20px; height: 20px; border-radius: 5px; object-fit: cover; display: block; flex: none; }

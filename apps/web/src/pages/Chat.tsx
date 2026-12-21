@@ -4,7 +4,7 @@ import type { AppCtx } from "../App";
 import { CatLogo, Icon } from "../components/Icons";
 import { ConfirmDialog, FitPill, ProgressBar } from "../components/Ui";
 import { Markdown } from "../components/Markdown";
-import type { ChatFile, ChatMessage, ChatSession, ChatToolCall, LoadedInfo, ModelGroupView, ToolInfo } from "../types";
+import type { ChatFile, ChatImage, ChatMessage, ChatSession, ChatToolCall, ChatVideo, LoadedInfo, ModelGroupView, ToolInfo } from "../types";
 import {
   appendMessages,
   createSession,
@@ -29,8 +29,177 @@ const MAX_ATTACH_FILES = 6;
 const MAX_ATTACH_CHARS = 80_000;
 const ATTACH_TOTAL_CHARS = 160_000;
 const MAX_ATTACH_BYTES = 4 * 1024 * 1024;
+const MAX_IMAGES = 4;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_VIDEOS = 2;
+const MAX_VIDEO_BYTES = 40 * 1024 * 1024;
+const MAX_VIDEO_FRAMES = 4;
+const MAX_DOC_BYTES = 25 * 1024 * 1024;
+const MAX_PDF_PAGES = 60;
 const ATTACH_EXT =
   /\.(txt|md|markdown|csv|tsv|json|jsonl|yaml|yml|toml|log|xml|html|htm|css|js|jsx|ts|tsx|py|rs|go|java|c|h|cpp|hpp|cs|rb|php|sh|bash|zsh|sql|ini|cfg|conf|tex|srt|vtt|env)$/i;
+
+type MediaKind = "image" | "video" | "pdf" | "docx" | "text" | "skip";
+
+function mediaKind(f: File): MediaKind {
+  const n = f.name.toLowerCase();
+  if (f.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp|avif)$/.test(n)) return "image";
+  if (f.type.startsWith("video/") || /\.(mp4|webm|mov|m4v)$/.test(n)) return "video";
+  if (f.type === "application/pdf" || n.endsWith(".pdf")) return "pdf";
+  if (n.endsWith(".docx")) return "docx";
+  if (ATTACH_EXT.test(f.name) || f.type.startsWith("text/")) return "text";
+  return "skip";
+}
+
+function readDataUrl(f: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ""));
+    r.onerror = () => reject(new Error("could not read file"));
+    r.readAsDataURL(f);
+  });
+}
+
+/** Downscale/re-encode an image so it stays small enough to keep in this browser. */
+async function shrinkImage(dataUrl: string, maxDim = 1024, quality = 0.84): Promise<string> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("could not decode image"));
+    el.src = dataUrl;
+  });
+  const iw = img.naturalWidth || 1;
+  const ih = img.naturalHeight || 1;
+  const scale = Math.min(1, maxDim / Math.max(iw, ih));
+  const w = Math.max(1, Math.round(iw * scale));
+  const h = Math.max(1, Math.round(ih * scale));
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const g = c.getContext("2d");
+  if (!g) return dataUrl;
+  g.fillStyle = "#ffffff";
+  g.fillRect(0, 0, w, h);
+  g.drawImage(img, 0, 0, w, h);
+  return c.toDataURL("image/jpeg", quality);
+}
+
+let pdfjsPromise: Promise<typeof import("pdfjs-dist")> | null = null;
+async function loadPdfjs() {
+  if (!pdfjsPromise) {
+    pdfjsPromise = (async () => {
+      const lib = await import("pdfjs-dist");
+      const worker = (await import("pdfjs-dist/build/pdf.worker.min.mjs?url")).default;
+      lib.GlobalWorkerOptions.workerSrc = worker;
+      return lib;
+    })();
+  }
+  return pdfjsPromise;
+}
+
+async function extractPdfText(f: File): Promise<string> {
+  const lib = await loadPdfjs();
+  const data = new Uint8Array(await f.arrayBuffer());
+  const task = lib.getDocument({ data });
+  const doc = await task.promise;
+  try {
+    const pages = Math.min(doc.numPages, MAX_PDF_PAGES);
+    const out: string[] = [];
+    for (let i = 1; i <= pages; i++) {
+      const page = await doc.getPage(i);
+      const tc = await page.getTextContent();
+      const line = tc.items.map((it) => (it && typeof it === "object" && "str" in it ? String((it as { str?: string }).str ?? "") : "")).join(" ");
+      if (line.trim()) out.push(`[Page ${i}]\n${line.replace(/\s+/g, " ").trim()}`);
+    }
+    if (doc.numPages > pages) out.push(`[... ${doc.numPages - pages} more pages not extracted ...]`);
+    return out.join("\n\n");
+  } finally {
+    void task.destroy();
+  }
+}
+
+async function extractDocxText(f: File): Promise<string> {
+  const { unzipSync } = await import("fflate");
+  const zip = unzipSync(new Uint8Array(await f.arrayBuffer()));
+  const doc = zip["word/document.xml"];
+  if (!doc) return "";
+  const xml = new TextDecoder().decode(doc);
+  return xml
+    .replace(/<\/w:p>/g, "\n")
+    .replace(/<w:tab\/>/g, "\t")
+    .replace(/<w:br\/>/g, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** Sample a few frames (first quarter … last quarter) from a local video via <video>+<canvas>. */
+async function grabVideoFrames(f: File): Promise<{ durationSec: number; poster: string; frames: { dataUrl: string; t: number }[] }> {
+  const url = URL.createObjectURL(f);
+  const video = document.createElement("video");
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = "auto";
+  video.src = url;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => reject(new Error("video took too long to load")), 12000);
+      video.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      video.onerror = () => {
+        window.clearTimeout(timer);
+        reject(new Error("this browser cannot decode that video codec"));
+      };
+    });
+    const duration = Number.isFinite(video.duration) && video.duration > 0 ? Math.min(video.duration, 3600) : 1;
+    const count = Math.min(MAX_VIDEO_FRAMES, duration > 15 ? 4 : 3);
+    const scale = Math.min(1, 768 / Math.max(video.videoWidth || 640, 1));
+    const w = Math.max(1, Math.round((video.videoWidth || 640) * scale));
+    const h = Math.max(1, Math.round((video.videoHeight || 360) * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const g = canvas.getContext("2d");
+    if (!g) throw new Error("canvas unavailable");
+    const frames: { dataUrl: string; t: number }[] = [];
+    for (let i = 0; i < count; i++) {
+      const t = (duration * (i + 0.5)) / count;
+      await new Promise<void>((resolve, reject) => {
+        const timer = window.setTimeout(() => reject(new Error("video seek timed out")), 6000);
+        video.onseeked = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        try {
+          video.currentTime = Math.min(Math.max(0.02, duration - 0.05), Math.max(0.02, t));
+        } catch {
+          window.clearTimeout(timer);
+          reject(new Error("video seek failed"));
+        }
+      });
+      g.drawImage(video, 0, 0, w, h);
+      frames.push({ t, dataUrl: canvas.toDataURL("image/jpeg", 0.78) });
+    }
+    const poster = frames.length ? await shrinkImage(frames[0].dataUrl, 320, 0.7) : "";
+    return { durationSec: duration, poster, frames };
+  } finally {
+    video.removeAttribute("src");
+    try {
+      video.load();
+    } catch {
+      /* ignore */
+    }
+    URL.revokeObjectURL(url);
+  }
+}
 
 interface ChatSettings {
   temperature: number;
@@ -123,6 +292,7 @@ function liveModeDescription(loaded: LoadedInfo | null | undefined, groupId: str
     else if (loaded.spec.startsWith("dflash")) bits.push("DFlash draft boost");
     else bits.push(`${loaded.spec} boost`);
   }
+  if (loaded.vision) bits.push("vision");
   return bits.length ? bits.join(" · ") : null;
 }
 
@@ -155,6 +325,8 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [input, setInput] = useState("");
   const [pendingFiles, setPendingFiles] = useState<ChatFile[]>([]);
+  const [pendingImages, setPendingImages] = useState<ChatImage[]>([]);
+  const [pendingVideos, setPendingVideos] = useState<ChatVideo[]>([]);
   const [readingFiles, setReadingFiles] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -452,12 +624,27 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
 
       try {
         // Load on demand. The daemon unloads any previous model itself.
-        if (ctx.overview?.loaded?.groupId !== targetModelId) {
+        const prevLoaded = ctx.overview?.loaded;
+        let loadedNow: LoadedInfo | null = prevLoaded && prevLoaded.groupId === targetModelId ? prevLoaded : null;
+        if (!loadedNow) {
           setPhase("Loading model…");
           const t0 = Date.now();
-          await api.load(targetModelId);
+          const res = await api.load(targetModelId);
           loadMs = Date.now() - t0;
+          loadedNow = res.loaded ?? null;
           void ctx.refresh();
+        }
+        // Images / video frames need a multimodal projector (`--mmproj`) on the
+        // running llama-server. Tell the user exactly how to enable it instead
+        // of letting the engine reject the request opaquely.
+        const wantsVision = wire.some(
+          (m) => (m.attachments?.length ?? 0) > 0 || (m.videos?.length ?? 0) > 0,
+        );
+        if (wantsVision && !loadedNow?.vision) {
+          ctx.openModel();
+          throw new Error(
+            "Images and video need a vision projector. On the Model Hub page, click “Add vision” for this model (downloads its mmproj file), then send again.",
+          );
         }
         genStart = Date.now();
 
@@ -670,44 +857,119 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     const incoming = Array.from(list);
     if (!incoming.length) return;
     setReadingFiles(true);
-    const next = [...pendingFiles];
-    let skipped = 0;
+    const nextFiles = [...pendingFiles];
+    const nextImages = [...pendingImages];
+    const nextVideos = [...pendingVideos];
+    const problems: string[] = [];
     let trimmed = 0;
+    const skip = (why: string) => problems.push(why);
+    const pushText = (name: string, size: number, raw: string, truncated = false) => {
+      let text = raw;
+      let wasTrimmed = truncated;
+      if (text.length > MAX_ATTACH_CHARS) {
+        text = text.slice(0, MAX_ATTACH_CHARS);
+        wasTrimmed = true;
+      }
+      const used = nextFiles.reduce((n, x) => n + x.text.length, 0);
+      if (used + text.length > ATTACH_TOTAL_CHARS) {
+        text = text.slice(0, Math.max(0, ATTACH_TOTAL_CHARS - used));
+        wasTrimmed = true;
+      }
+      if (!text.trim()) {
+        skip(`${name}: nothing left to attach after the size cap`);
+        return;
+      }
+      if (wasTrimmed) trimmed++;
+      nextFiles.push({ name, size, text, truncated: wasTrimmed });
+    };
     for (const f of incoming) {
-      if (next.length >= MAX_ATTACH_FILES || f.size > MAX_ATTACH_BYTES || (!ATTACH_EXT.test(f.name) && !f.type.startsWith("text/"))) {
-        skipped++;
+      const kind = mediaKind(f);
+      if (kind === "skip") {
+        skip(`${f.name}: unsupported type (documents, code, CSV/JSON, PDF, DOCX, images and mp4/webm/mov video are supported)`);
         continue;
       }
       try {
-        let text = await f.text();
-        if (!text.trim() || text.includes("\u0000")) {
-          skipped++;
-          continue;
+        if (kind === "image") {
+          if (nextImages.length >= MAX_IMAGES) {
+            skip(`${f.name}: up to ${MAX_IMAGES} images per message`);
+            continue;
+          }
+          if (f.size > MAX_IMAGE_BYTES) {
+            skip(`${f.name}: image is over ${formatBytes(MAX_IMAGE_BYTES)}`);
+            continue;
+          }
+          const raw = await readDataUrl(f);
+          const dataUrl = await shrinkImage(raw, 1024, 0.84);
+          nextImages.push({ name: f.name, mime: f.type || "image/jpeg", dataUrl });
+        } else if (kind === "video") {
+          if (nextVideos.length >= MAX_VIDEOS) {
+            skip(`${f.name}: up to ${MAX_VIDEOS} videos per message`);
+            continue;
+          }
+          if (f.size > MAX_VIDEO_BYTES) {
+            skip(`${f.name}: video is over ${formatBytes(MAX_VIDEO_BYTES)}`);
+            continue;
+          }
+          const grab = await grabVideoFrames(f);
+          if (!grab.frames.length) {
+            skip(`${f.name}: could not read frames from that video`);
+            continue;
+          }
+          nextVideos.push({
+            name: f.name,
+            size: f.size,
+            frames: grab.frames.length,
+            durationSec: grab.durationSec,
+            poster: grab.poster,
+            frameData: grab.frames,
+          });
+        } else {
+          // Documents: text/Markdown/code/CSV/JSON, PDF (text layer) and DOCX.
+          if (nextFiles.length >= MAX_ATTACH_FILES) {
+            skip(`${f.name}: up to ${MAX_ATTACH_FILES} documents per message`);
+            continue;
+          }
+          const limit = kind === "text" ? MAX_ATTACH_BYTES : MAX_DOC_BYTES;
+          if (f.size > limit) {
+            skip(`${f.name}: document is over ${formatBytes(limit)}`);
+            continue;
+          }
+          if (kind === "pdf") {
+            const text = await extractPdfText(f);
+            if (!text.trim()) {
+              skip(`${f.name}: no selectable text found (scanned PDFs need OCR, which isn't built in)`);
+              continue;
+            }
+            pushText(f.name, f.size, text, true);
+          } else if (kind === "docx") {
+            const text = await extractDocxText(f);
+            if (!text.trim()) {
+              skip(`${f.name}: no text found in that DOCX`);
+              continue;
+            }
+            pushText(f.name, f.size, text, true);
+          } else {
+            let text = await f.text();
+            if (!text.trim() || text.includes("\u0000")) {
+              skip(`${f.name}: not readable as text`);
+              continue;
+            }
+            pushText(f.name, f.size, text);
+          }
         }
-        let wasTrimmed = false;
-        if (text.length > MAX_ATTACH_CHARS) {
-          text = text.slice(0, MAX_ATTACH_CHARS);
-          wasTrimmed = true;
-        }
-        const used = next.reduce((n, x) => n + x.text.length, 0);
-        if (used + text.length > ATTACH_TOTAL_CHARS) {
-          text = text.slice(0, Math.max(0, ATTACH_TOTAL_CHARS - used));
-          wasTrimmed = true;
-        }
-        if (!text) {
-          skipped++;
-          continue;
-        }
-        if (wasTrimmed) trimmed++;
-        next.push({ name: f.name, size: f.size, text, truncated: wasTrimmed });
-      } catch {
-        skipped++;
+      } catch (e) {
+        skip(`${f.name}: ${e instanceof Error ? e.message : "could not read"}`);
       }
     }
-    setPendingFiles(next);
+    setPendingFiles(nextFiles);
+    setPendingImages(nextImages);
+    setPendingVideos(nextVideos);
     setReadingFiles(false);
     if (fileRef.current) fileRef.current.value = "";
-    if (skipped) ctx.toast(`Skipped ${skipped} file${skipped === 1 ? "" : "s"} — attach up to ${MAX_ATTACH_FILES} text, Markdown, code, CSV or JSON files under 4 MB.`, "info");
+    if (problems.length) {
+      const extra = problems.length > 2 ? ` (+${problems.length - 2} more)` : "";
+      ctx.toast(`Skipped — ${problems.slice(0, 2).join("; ")}${extra}`, "info");
+    }
     if (trimmed) ctx.toast(`${trimmed} file${trimmed === 1 ? " was" : "s were"} trimmed to stay in this browser — long files still get their most relevant passages.`, "info");
   };
 
@@ -742,6 +1004,8 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
       content: text,
       createdAt: now,
       ...(pendingFiles.length ? { files: pendingFiles } : {}),
+      ...(pendingImages.length ? { attachments: pendingImages } : {}),
+      ...(pendingVideos.length ? { videos: pendingVideos } : {}),
     };
     const assistantId = `a_${now}_${Math.random().toString(36).slice(2, 7)}`;
     const assistantMsg: ChatMessage = {
@@ -756,6 +1020,8 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     appendMessages(session.id, [userMsg, assistantMsg]);
     setInput("");
     if (pendingFiles.length) setPendingFiles([]);
+    if (pendingImages.length) setPendingImages([]);
+    if (pendingVideos.length) setPendingVideos([]);
     if (taRef.current) taRef.current.style.height = "auto";
     void runCompletion(session.id, assistantId, wire, modelId, settings);
     window.setTimeout(() => taRef.current?.focus(), 0);
@@ -828,7 +1094,11 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
       if (m.role === "user") {
         lines.push("## You", "", m.content, "");
         for (const f of m.files ?? []) lines.push(`- Attached: \`${f.name}\` (${formatBytes(f.size)}${f.truncated ? ", trimmed" : ""})`);
-        if (m.files?.length) lines.push("");
+        for (const a of m.attachments ?? []) lines.push(`- Image: \`${a.name}\`${a.note ? ` (${a.note})` : ""}`);
+        for (const v of m.videos ?? []) {
+          lines.push(`- Video: \`${v.name}\` (${v.frames} frame${v.frames === 1 ? "" : "s"}${v.durationSec ? `, ${v.durationSec.toFixed(1)}s` : ""})`);
+        }
+        if (m.files?.length || m.attachments?.length || m.videos?.length) lines.push("");
       } else {
         lines.push(`## MeowAI${m.model ? ` · ${m.model}` : ""}`, "");
         for (const tc of m.toolCalls ?? []) {
@@ -1090,6 +1360,34 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                     ))}
                   </div>
                 ) : null}
+                {m.attachments?.length || m.videos?.length ? (
+                  <div className="attach-media">
+                    {(m.attachments ?? []).map((a, i) => (
+                      <a
+                        className="media-thumb"
+                        key={`img-${i}`}
+                        href={a.dataUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        title={`${a.name}${a.note ? ` · ${a.note}` : ""}`}
+                      >
+                        <img src={a.dataUrl} alt={a.name} loading="lazy" />
+                      </a>
+                    ))}
+                    {(m.videos ?? []).map((v, i) => (
+                      <span
+                        className="media-thumb media-video"
+                        key={`vid-${i}`}
+                        title={`${v.name} · ${v.frames} frame${v.frames === 1 ? "" : "s"}${v.durationSec ? ` · ${v.durationSec.toFixed(1)}s` : ""}`}
+                      >
+                        {v.poster ? <img src={v.poster} alt={v.name} loading="lazy" /> : <span className="tiny">{v.name}</span>}
+                        <span className="media-badge">
+                          <Icon name="play" size={10} /> Video
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
               </div>
               {!busy && !editingMsg ? (
                 <div className="msg-actions user-actions">
@@ -1324,8 +1622,8 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             </div>
           ) : null}
           <div className="composer">
-            {pendingFiles.length || readingFiles ? (
-              <div className="attach-row" aria-label="Attached files">
+            {pendingFiles.length || pendingImages.length || pendingVideos.length || readingFiles ? (
+              <div className="attach-row" aria-label="Attached files and media">
                 {pendingFiles.map((f, i) => (
                   <span className="attach-chip" key={`${f.name}-${i}`} title={`${f.name} · ${formatBytes(f.size)} · stays in this browser until sent to your local model`}>
                     <Icon name="file" size={11} /> <span className="ellipsis">{f.name}</span> <em>{formatBytes(f.size)}</em>
@@ -1333,6 +1631,41 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                       className="attach-x"
                       aria-label={`Remove ${f.name}`}
                       onClick={() => setPendingFiles((xs) => xs.filter((_, j) => j !== i))}
+                    >
+                      <Icon name="x" size={10} />
+                    </button>
+                  </span>
+                ))}
+                {pendingImages.map((im, i) => (
+                  <span
+                    className="attach-chip media-chip"
+                    key={`${im.name}-${i}`}
+                    title={`${im.name} · ${im.note ?? "image"} · sent only to your local vision model`}
+                  >
+                    <img className="chip-thumb" src={im.dataUrl} alt="" />
+                    <span className="ellipsis">{im.note ?? im.name}</span>
+                    <button
+                      className="attach-x"
+                      aria-label={`Remove ${im.name}`}
+                      onClick={() => setPendingImages((xs) => xs.filter((_, j) => j !== i))}
+                    >
+                      <Icon name="x" size={10} />
+                    </button>
+                  </span>
+                ))}
+                {pendingVideos.map((v, i) => (
+                  <span
+                    className="attach-chip media-chip"
+                    key={`${v.name}-${i}`}
+                    title={`${v.name} · ${v.frames} frames${v.durationSec ? ` · ${v.durationSec.toFixed(1)}s` : ""}`}
+                  >
+                    {v.poster ? <img className="chip-thumb" src={v.poster} alt="" /> : <Icon name="play" size={11} />}
+                    <span className="ellipsis">{v.name}</span>
+                    <em>{v.frames} frames</em>
+                    <button
+                      className="attach-x"
+                      aria-label={`Remove ${v.name}`}
+                      onClick={() => setPendingVideos((xs) => xs.filter((_, j) => j !== i))}
                     >
                       <Icon name="x" size={10} />
                     </button>
@@ -1514,7 +1847,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                   type="file"
                   multiple
                   style={{ display: "none" }}
-                  accept=".txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.log,.xml,.html,.htm,.css,.js,.jsx,.ts,.tsx,.py,.rs,.go,.java,.c,.h,.cpp,.hpp,.cs,.rb,.php,.sh,.bash,.zsh,.sql,.ini,.cfg,.conf,.tex,.srt,.vtt,.env,text/*"
+                  accept=".txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.yaml,.yml,.toml,.log,.xml,.html,.htm,.css,.js,.jsx,.ts,.tsx,.py,.rs,.go,.java,.c,.h,.cpp,.hpp,.cs,.rb,.php,.sh,.bash,.zsh,.sql,.ini,.cfg,.conf,.tex,.srt,.vtt,.env,.pdf,.docx,image/png,image/jpeg,image/webp,image/gif,image/bmp,video/mp4,video/webm,video/quicktime,video/x-m4v,video/*,text/*"
                   onChange={(e) => {
                     if (e.target.files?.length) void addFiles(e.target.files);
                   }}
@@ -1524,11 +1857,13 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                 <button
                   className="tool-pill"
                   onClick={() => fileRef.current?.click()}
-                  title={`Attach text, Markdown, code, CSV or JSON files — they stay local and are only sent to your local model (up to ${MAX_ATTACH_FILES}, 4 MB each)`}
+                  title={`Attach documents (txt, md, pdf, docx, code, CSV, JSON), images or a short video — stays local and goes only to your local model (up to ${MAX_ATTACH_FILES} docs, ${MAX_IMAGES} images, ${MAX_VIDEOS} video)`}
                 >
                   <Icon name="paperclip" size={14} />
                   Attach
-                  {pendingFiles.length ? <span className="tool-pill-state">{pendingFiles.length}</span> : null}
+                  {pendingFiles.length + pendingImages.length + pendingVideos.length ? (
+                    <span className="tool-pill-state">{pendingFiles.length + pendingImages.length + pendingVideos.length}</span>
+                  ) : null}
                 </button>
                 <div className="composer-pop-wrap" ref={settingsWrapRef}>
                   <button
