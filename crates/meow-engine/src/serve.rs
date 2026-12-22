@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::gguf::GgufFile;
 use crate::model::{Qwen35Model, Qwen35State};
 use crate::ops::argmax;
-use crate::qwen4::{q4_dump_timings, Qwen4Model, Qwen4State};
+use crate::qwen4::{q4_dump_timings, q4_reset_timings, Qwen4Model, Qwen4State};
 use crate::tokenizer::Tokenizer;
 
 pub struct ServeOptions {
@@ -653,6 +653,7 @@ fn handle_chat(
         logits = engine.forward(&mut st, tok)?;
     }
     let prompt_ms = prompt_start.elapsed().as_secs_f64() * 1000.0;
+    if matches!(engine.as_ref(), Engine::Q4(_)) { q4_reset_timings(); }
 
     let decode_start = Instant::now();
     let mut rng = Rng::new(req.params.seed);
@@ -700,9 +701,13 @@ fn handle_chat(
         eprintln!(
             "meow-engine serve: chat prompt={prompt_n} tok ({prompt_ms:.0} ms) gen={generated} tok ({decode_ms:.0} ms, {tps:.2} tok/s) total={total_ms:.0} ms finish={finish_reason}"
         );
-        if matches!(engine.as_ref(), Engine::Q4(_)) {
+        if let Engine::Q4(m) = engine.as_ref() {
+            let _ = crate::qwen4::Q4_CACHE_STATS.set(m.cache_stats());
             q4_dump_timings(generated.max(1));
         }
+    }
+    if let Engine::Q4(m) = engine.as_ref() {
+        m.save_expert_freq();
     }
     if req.stream {
         emitter.finish_stream(finish_reason)?;

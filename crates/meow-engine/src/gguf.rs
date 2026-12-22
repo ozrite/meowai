@@ -387,6 +387,10 @@ pub struct WeightData {
     bytes: &'static [u8],
     owned: Option<Vec<u8>>,
     file: File,
+    /// Separate descriptor used for streamed expert reads. On macOS it has
+    /// F_NOCACHE set so expert misses do not pollute the unified page cache
+    /// (the expert cache holds its own resident copies).
+    direct_file: Option<File>,
     data_offset: u64,
 }
 
@@ -420,10 +424,22 @@ impl WeightData {
             // SAFETY: mapping is read-only and lives for the lifetime of WeightData;
             // Drop unmaps it after all tensor reads/sub-slices are gone.
             let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+            let direct_file = File::open(path).ok().map(|f| {
+                #[cfg(target_os = "macos")]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    // F_NOCACHE = 48 on macOS: bypass unified buffer cache.
+                    unsafe {
+                        libc::fcntl(f.as_raw_fd(), 48, 1);
+                    }
+                }
+                f
+            });
             Ok(Self {
                 bytes,
                 owned: None,
                 file,
+                direct_file,
                 data_offset,
             })
         }
@@ -435,6 +451,7 @@ impl WeightData {
                 bytes: &[],
                 owned: Some(bytes),
                 file,
+                direct_file: None,
                 data_offset,
             })
         }
@@ -480,8 +497,8 @@ impl WeightData {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            self.file
-                .read_exact_at(&mut buf, abs)
+            let f = self.direct_file.as_ref().unwrap_or(&self.file);
+            f.read_exact_at(&mut buf, abs)
                 .with_context(|| format!("pread {len} bytes at {abs}"))?;
         }
         #[cfg(not(unix))]

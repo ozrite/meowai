@@ -17,7 +17,24 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+fn init_thread_pool() {
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        if logical >= 8 {
+            // Apple Silicon: 4 performance + 4 efficiency cores. Six workers
+            // (4 P + 2 E) measured fastest; 8 workers stall on E-core latency.
+            let _ = rayon::ThreadPoolBuilder::new()
+                .num_threads(6)
+                .build_global();
+        }
+    }
+}
+
 fn main() {
+    init_thread_pool();
     if let Err(e) = run() {
         eprintln!("error: {e:#}");
         std::process::exit(1);
@@ -211,6 +228,7 @@ fn generate(path: &str, args: &[String]) -> Result<()> {
         prompt_ms,
         prompt_ids.len() as f64 / (prompt_ms / 1000.0).max(1e-6)
     );
+    meow_engine::qwen4::q4_reset_timings();
     let mut logits = last_logits.context("no logits")?;
     if let Ok(outp) = std::env::var("MEOWAI_LOGITS_OUT") {
         let bytes: Vec<u8> = logits.iter().flat_map(|f| f.to_le_bytes()).collect();
@@ -310,6 +328,7 @@ fn generate_qwen4(path: &str, args: &[String]) -> Result<()> {
         prompt_ms,
         prompt_ids.len() as f64 / (prompt_ms / 1000.0).max(1e-6)
     );
+    meow_engine::qwen4::q4_reset_timings();
     let mut logits = last_logits.context("no logits")?;
     if let Ok(outp) = std::env::var("MEOWAI_LOGITS_OUT") {
         let bytes: Vec<u8> = logits.iter().flat_map(|f| f.to_le_bytes()).collect();
@@ -352,6 +371,7 @@ fn generate_qwen4(path: &str, args: &[String]) -> Result<()> {
     );
     println!("generated ids: {:?}", generated);
     let out = model.tokenizer.decode(&generated);
+    model.save_expert_freq();
     let _ = meow_engine::qwen4::Q4_CACHE_STATS.set(model.cache_stats());
     meow_engine::qwen4::q4_dump_timings(st.pos);
     meow_engine::ops::profile_dump();

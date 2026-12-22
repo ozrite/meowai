@@ -9,7 +9,7 @@ use anyhow::{bail, Result};
 use rayon::prelude::*;
 
 use crate::gguf::{TensorInfo, WeightData};
-use crate::quant::{dequant_row, dot_row};
+use crate::quant::{dequant_row, dot_row, GgmlType};
 
 static PROFILE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (f64, u64)>>> =
     std::sync::OnceLock::new();
@@ -151,6 +151,8 @@ pub fn tensor_to_f32(wd: &WeightData, t: &TensorInfo) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+/// If a 4-row Q8A kernel exists for this type, dot four consecutive rows.
+#[inline]
 /// Matrix-vector product: `y[r] = dot(row_r, x)`.
 /// Tensor dims are `[cols, rows]` (GGUF/ggml convention: ne[0] = input dim).
 pub fn matvec(wd: &WeightData, t: &TensorInfo, x: &[f32]) -> Result<Vec<f32>> {
@@ -195,7 +197,16 @@ pub fn matvec(wd: &WeightData, t: &TensorInfo, x: &[f32]) -> Result<Vec<f32>> {
                 | crate::quant::GgmlType::Q2_K
         )
         && cols % 256 == 0;
-    if use_q8k {
+    let use_bf16 = ty == crate::quant::GgmlType::BF16
+        && cols % 8 == 0
+        && crate::quant::bf16_dot_supported();
+    if use_bf16 {
+        let xb = crate::quant::prepare_bf16(x);
+        out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+            let row = &bytes[r * row_bytes..(r + 1) * row_bytes];
+            *slot = crate::quant::dot_bf16_prepared(row, &xb);
+        });
+    } else if use_q8k {
         let xq = crate::quant::quantize_q8a_row(x);
         out.par_iter_mut().enumerate().for_each(|(r, slot)| {
             let row = &bytes[r * row_bytes..(r + 1) * row_bytes];
@@ -344,6 +355,121 @@ pub struct RawSpec<'a> {
     pub x: &'a [f32],
 }
 
+/// Matrix-vector product over a raw quantized byte buffer.
+pub fn matvec_raw(
+    ty: GgmlType,
+    bytes: &[u8],
+    cols: usize,
+    rows: usize,
+    x: &[f32],
+) -> Result<Vec<f32>> {
+    if x.len() != cols {
+        bail!("matvec_raw: x len {} != cols {cols}", x.len());
+    }
+    let rb = ty.row_bytes(cols)?;
+    if bytes.len() < rb * rows {
+        bail!("matvec_raw: buffer too small");
+    }
+    let mut out = vec![0.0f32; rows];
+    let use_q8k = crate::quant::q8k_supported()
+        && crate::quant::q8k_enabled()
+        && cols % 256 == 0
+        && matches!(
+            ty,
+            GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::IQ2_XXS | GgmlType::Q2_K | GgmlType::Q8_0
+        );
+    let use_bf16 = ty == GgmlType::BF16 && cols % 8 == 0 && crate::quant::bf16_dot_supported();
+    if use_bf16 {
+        let xb = crate::quant::prepare_bf16(x);
+        out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+            *slot = crate::quant::dot_bf16_prepared(&bytes[r * rb..(r + 1) * rb], &xb);
+        });
+    } else if use_q8k {
+        let xq = crate::quant::quantize_q8a_row(x);
+        out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+            *slot = crate::quant::dot_row_q8a(ty, &bytes[r * rb..(r + 1) * rb], &xq);
+        });
+    } else {
+        out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+            *slot = dot_row(ty, &bytes[r * rb..(r + 1) * rb], x).unwrap_or(0.0);
+        });
+    }
+    Ok(out)
+}
+
+/// Q8_0 matrix-vector product laid out as `rows` rows of `blocks * 8` Q8_0
+/// blocks covering the first `blocks * 256` columns, plus an optional f32 tail
+/// of `tail_cols` columns per row.
+pub fn matvec_q8_0_rows(
+    bytes: &[u8],
+    rows: usize,
+    blocks: usize,
+    x: &[f32],
+    tail: Option<(&[f32], usize)>,
+) -> Result<Vec<f32>> {
+    let cols = blocks * 256;
+    let tail_cols = tail.map(|t| t.1).unwrap_or(0);
+    if x.len() != cols + tail_cols {
+        bail!("matvec_q8_0_rows: x len {} != {}", x.len(), cols + tail_cols);
+    }
+    let row_bytes = blocks * 288;
+    if bytes.len() < rows * row_bytes {
+        bail!("matvec_q8_0_rows: buffer too small");
+    }
+    let xq = crate::quant::quantize_q8a_row(&x[..cols]);
+    let mut out = vec![0.0f32; rows];
+    out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+        let mut v = crate::quant::dot_q8_0_f32scale_q8a_row(
+            &bytes[r * row_bytes..(r + 1) * row_bytes],
+            &xq,
+        );
+        if let Some((t, tc)) = tail {
+            let base = r * tc;
+            for k in 0..tc {
+                v += t[base + k] * x[cols + k];
+            }
+        }
+        *slot = v;
+    });
+    Ok(out)
+}
+
+/// Q4_0 custom-layout HC matvec: `rows` rows of `blocks * 160` bytes covering
+/// the first `blocks * 256` columns, plus an optional f32 tail per row.
+pub fn matvec_q4_0_rows(
+    bytes: &[u8],
+    rows: usize,
+    blocks: usize,
+    x: &[f32],
+    tail: Option<(&[f32], usize)>,
+) -> Result<Vec<f32>> {
+    let cols = blocks * 256;
+    let tail_cols = tail.map(|t| t.1).unwrap_or(0);
+    if x.len() != cols + tail_cols {
+        bail!("matvec_q4_0_rows: x len {} != {}", x.len(), cols + tail_cols);
+    }
+    let row_bytes = blocks * 160;
+    if bytes.len() < rows * row_bytes {
+        bail!("matvec_q4_0_rows: buffer too small");
+    }
+    let xq = crate::quant::quantize_q8a_row(&x[..cols]);
+    let mut out = vec![0.0f32; rows];
+    out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+        let mut v = crate::quant::dot_q4_0_f32scale_q8a_row(
+            &bytes[r * row_bytes..(r + 1) * row_bytes],
+            &xq,
+        );
+        if let Some((t, tc)) = tail {
+            let base = r * tc;
+            for j in 0..tc {
+                v += t[base + j] * x[cols + j];
+            }
+        }
+        *slot = v;
+    });
+    Ok(out)
+}
+
 /// Compute several matrix-vector products in one row-parallel rayon pool.
 /// Each row is computed with the same kernel as `matvec`, so results match
 /// the single-matrix path; only activation quantization and fan-out are shared.
@@ -382,36 +508,46 @@ pub fn matvec_multi(specs: &[RawSpec<'_>]) -> Result<Vec<Vec<f32>>> {
         starts.push(starts.last().unwrap() + s.rows);
     }
     let q8_enabled = crate::quant::q8k_supported() && crate::quant::q8k_enabled();
-    let xqs: Vec<Option<Vec<crate::quant::Q8A>>> = specs
-        .iter()
-        .map(|s| {
-            if q8_enabled
-                && s.cols % 256 == 0
-                && matches!(
-                    s.ty,
-                    GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::IQ2_XXS | GgmlType::Q2_K
-                )
-            {
-                Some(quantize_q8a_row(s.x))
+    let mut xqs: Vec<Option<std::sync::Arc<Vec<crate::quant::Q8A>>>> = Vec::with_capacity(specs.len());
+    let mut cache: Vec<(*const f32, usize, std::sync::Arc<Vec<crate::quant::Q8A>>)> = Vec::new();
+    for s in specs {
+        if q8_enabled
+            && s.cols % 256 == 0
+            && matches!(
+                s.ty,
+                GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::IQ2_XXS | GgmlType::Q2_K
+            )
+        {
+            let key = (s.x.as_ptr(), s.x.len());
+            if let Some((_, _, q)) = cache.iter().find(|(p, l, _)| (*p, *l) == key) {
+                xqs.push(Some(q.clone()));
             } else {
-                None
+                let q = std::sync::Arc::new(quantize_q8a_row(s.x));
+                cache.push((key.0, key.1, q.clone()));
+                xqs.push(Some(q));
             }
-        })
-        .collect();
+        } else {
+            xqs.push(None);
+        }
+    }
     let _prof_t0 = if profile_on() { Some(std::time::Instant::now()) } else { None };
-    let flat: Vec<f32> = (0..total_rows)
+    let out: Vec<Vec<f32>> = (0..specs.len())
         .into_par_iter()
-        .map(|gi| {
-            let si = starts.partition_point(|&start| start <= gi) - 1;
+        .map(|si| {
             let s = &specs[si];
-            let r = gi - starts[si];
             let rb = row_bytes[si];
-            let row = &s.bytes[r * rb..(r + 1) * rb];
-            if let Some(q) = &xqs[si] {
-                dot_row_q8a(s.ty, row, q)
+            let q = xqs[si].as_deref();
+            let mut res = vec![0.0f32; s.rows];
+            if let Some(q) = q {
+                res.par_iter_mut().enumerate().for_each(|(r, slot)| {
+                    *slot = dot_row_q8a(s.ty, &s.bytes[r * rb..(r + 1) * rb], q);
+                });
             } else {
-                dot_row(s.ty, row, s.x).unwrap_or(0.0)
+                res.par_iter_mut().enumerate().for_each(|(r, slot)| {
+                    *slot = dot_row(s.ty, &s.bytes[r * rb..(r + 1) * rb], s.x).unwrap_or(0.0);
+                });
             }
+            res
         })
         .collect();
     if let Some(t0) = _prof_t0 {
@@ -419,12 +555,6 @@ pub fn matvec_multi(specs: &[RawSpec<'_>]) -> Result<Vec<Vec<f32>>> {
         if let Some(first) = specs.first() {
             profile_add(first.name, t0.elapsed().as_secs_f64());
         }
-    }
-    let mut out = Vec::with_capacity(specs.len());
-    let mut off = 0usize;
-    for s in specs {
-        out.push(flat[off..off + s.rows].to_vec());
-        off += s.rows;
     }
     Ok(out)
 }

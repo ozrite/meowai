@@ -199,8 +199,17 @@ impl Qwen4Config {
 
 pub struct HcWeights {
     norm: Vec<f32>,
-    up: TensorInfo,
-    down_inject: TensorInfo,
+    /// Q8_0 blocks for the up projection [hc*embd, low_rank].
+    up: Vec<u8>,
+    up_rows: usize,
+    up_blocks: usize,
+    /// Q8_0 blocks for the first blocks*256 columns of down_inject.
+    down: Vec<u8>,
+    down_rows: usize,
+    down_blocks: usize,
+    /// f32 tail columns (e.g. the 4 per-stream inject logits in the 260-col down).
+    down_tail: Option<Vec<f32>>,
+    down_tail_cols: usize,
 }
 
 pub struct PleWeights {
@@ -266,12 +275,22 @@ struct CachedExpert {
     bytes: usize,
 }
 
+struct CacheEntry {
+    expert: Arc<CachedExpert>,
+    freq: u32,
+    last: u64,
+}
+
 struct ExpertCache {
-    entries: HashMap<(usize, usize), (Arc<CachedExpert>, u64)>,
-    lru: BTreeMap<u64, (usize, usize)>,
+    entries: HashMap<(usize, usize), CacheEntry>,
+    /// Ordered by (frequency, last_use): the first entry is the LFU eviction victim.
+    lfu: BTreeMap<(u32, u64), (usize, usize)>,
+    /// Learned per-(layer, expert) access counts, persisted across model loads.
+    freq_counts: Vec<u32>,
+    n_expert: usize,
     bytes: usize,
     max_bytes: usize,
-    tick: u64,
+    clock: u64,
     hits: u64,
     misses: u64,
 }
@@ -286,6 +305,7 @@ pub struct Qwen4Model {
     per_layer_embd: Option<TensorInfo>,
     output_hc: HcWeights,
     expert_cache: Mutex<ExpertCache>,
+    freq_file: Option<std::path::PathBuf>,
     pub tensor_count: usize,
     pub file_bytes: u64,
 }
@@ -317,17 +337,56 @@ impl Qwen4Model {
             .unwrap_or_else(|| token_embd.clone());
         let per_layer_embd = g.tensor("per_layer_token_embd.weight").cloned();
         let load_hc = |prefix: &str| -> Result<HcWeights> {
+            let norm = need_f32(&g, &wd, &format!("{prefix}_norm.weight"))?;
+            let up_t = need_tensor(&g, &format!("{prefix}_up.weight"))?;
+            let dn_t = g
+                .tensor(&format!("{prefix}_down_inject.weight"))
+                .or_else(|| g.tensor(&format!("{prefix}_down.weight")))
+                .cloned()
+                .ok_or_else(|| anyhow!("missing {prefix}_down[_inject].weight"))?;
+            if up_t.ty != crate::quant::GgmlType::BF16 || dn_t.ty != crate::quant::GgmlType::BF16 {
+                bail!("HC weights must be BF16, got {:?} / {:?}", up_t.ty, dn_t.ty);
+            }
+            let up_cols = up_t.dims[0] as usize;
+            let up_rows = up_t.dims[1] as usize;
+            if up_cols % 256 != 0 {
+                bail!("HC up cols {up_cols} must be a multiple of 256");
+            }
+            let up_blocks = up_cols / 256;
+            let up_raw = wd.tensor_bytes(&up_t)?;
+            let up = crate::quant::bf16_rows_to_q4_0_custom(&up_raw, up_cols, up_rows, up_blocks);
+            let dn_cols = dn_t.dims[0] as usize;
+            let dn_rows = dn_t.dims[1] as usize;
+            let dn_raw = wd.tensor_bytes(&dn_t)?;
+            let down_blocks = dn_cols / 256;
+            let down_tail_cols = dn_cols % 256;
+            let down = crate::quant::bf16_rows_to_q4_0_custom(&dn_raw, dn_cols, dn_rows, down_blocks);
+            let tail_vals = if down_tail_cols > 0 {
+                let mut t = vec![0.0f32; dn_rows * down_tail_cols];
+                for r in 0..dn_rows {
+                    for j in 0..down_tail_cols {
+                        let idx = r * dn_cols + down_blocks * 256 + j;
+                        let bits = u16::from_le_bytes([dn_raw[idx * 2], dn_raw[idx * 2 + 1]]) as u32;
+                        t[r * down_tail_cols + j] = f32::from_bits(bits << 16);
+                    }
+                }
+                Some(t)
+            } else {
+                None
+            };
             Ok(HcWeights {
-                norm: need_f32(&g, &wd, &format!("{prefix}_norm.weight"))?,
-                up: need_tensor(&g, &format!("{prefix}_up.weight"))?,
-                down_inject: need_tensor(&g, &format!("{prefix}_down_inject.weight"))?,
+                norm,
+                up,
+                up_rows,
+                up_blocks,
+                down,
+                down_rows: dn_rows,
+                down_blocks,
+                down_tail: tail_vals,
+                down_tail_cols,
             })
         };
-        let output_hc = HcWeights {
-            norm: need_f32(&g, &wd, "output_hc_norm.weight")?,
-            down_inject: need_tensor(&g, "output_hc_down.weight")?,
-            up: need_tensor(&g, "output_hc_up.weight")?,
-        };
+        let output_hc = load_hc("output_hc")?;
 
         let mut layers = Vec::with_capacity(config.n_layer);
         for i in 0..config.n_layer {
@@ -395,15 +454,19 @@ impl Qwen4Model {
         let cache_mib: usize = std::env::var("MEOWAI_EXPERT_CACHE_MIB")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| {
-                // Sensible default for a 16 GB Apple-silicon host; override
-                // with MEOWAI_EXPERT_CACHE_MIB (0 disables the cache).
-                std::env::var("MEOWAI_EXPERT_CACHE_MIB")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(4096)
+            .unwrap_or(6144);
+        let freq_file = std::env::var("MEOWAI_EXPERT_FREQ_FILE")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME").ok().map(|h| {
+                    std::path::PathBuf::from(h)
+                        .join(".meowai/cache/qwen4exp_expert_freq.bin")
+                })
             });
-        Ok(Self {
+        let n_layer = config.n_layer;
+        let n_expert = config.n_expert;
+        let model = Self {
             config,
             tokenizer,
             wd,
@@ -414,16 +477,134 @@ impl Qwen4Model {
             output_hc,
             expert_cache: Mutex::new(ExpertCache {
                 entries: HashMap::new(),
-                lru: BTreeMap::new(),
+                lfu: BTreeMap::new(),
+                freq_counts: vec![0u32; n_layer * n_expert],
+                n_expert,
                 bytes: 0,
                 max_bytes: cache_mib.saturating_mul(1024 * 1024),
-                tick: 0,
+                clock: 0,
                 hits: 0,
                 misses: 0,
             }),
+            freq_file,
             tensor_count,
             file_bytes,
-        })
+        };
+        model.load_expert_freq();
+        if std::env::var("MEOWAI_EXPERT_PRELOAD").ok().as_deref() != Some("0") {
+            model.preload_hot_experts()?;
+        }
+        Ok(model)
+    }
+
+    fn load_expert_freq(&self) {
+        let Some(path) = &self.freq_file else { return };
+        let Ok(bytes) = std::fs::read(path) else { return };
+        let mut cache = self.expert_cache.lock().unwrap();
+        let n = cache.freq_counts.len();
+        if bytes.len() == n * 4 {
+            for (i, slot) in cache.freq_counts.iter_mut().enumerate() {
+                *slot = u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+        }
+    }
+
+    /// Persist learned per-expert access counts so subsequent processes can
+    /// preload the true hot set instead of relearning it from scratch.
+    pub fn save_expert_freq(&self) {
+        let Some(path) = &self.freq_file else { return };
+        let bytes: Vec<u8> = {
+            let cache = self.expert_cache.lock().unwrap();
+            cache.freq_counts.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("bin.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    fn expert_tensor_bytes(&self, layer: usize) -> usize {
+        let moe = &self.layers[layer].moe;
+        let one = |t: &TensorInfo| -> usize {
+            let cols = t.dims[0] as usize;
+            let rows = if t.dims.len() >= 2 { t.dims[1] as usize } else { 1 };
+            t.ty.row_bytes(cols).unwrap_or(0) * rows
+        };
+        one(&moe.gate_exps) + one(&moe.up_exps) + one(&moe.down_exps)
+    }
+
+    /// Preload the highest-frequency learned experts up to 90% of the cache
+    /// budget. Skipped on a cold start (no learned counts yet).
+    fn preload_hot_experts(&self) -> Result<usize> {
+        let (max_bytes, counts, n_expert) = {
+            let cache = self.expert_cache.lock().unwrap();
+            (cache.max_bytes, cache.freq_counts.clone(), cache.n_expert)
+        };
+        if max_bytes == 0 {
+            return Ok(0);
+        }
+        let mut candidates: Vec<(u32, usize, usize, usize)> = Vec::new();
+        for layer in 0..self.layers.len() {
+            for e in 0..n_expert {
+                let c = counts[layer * n_expert + e];
+                if c == 0 {
+                    continue;
+                }
+                let bytes = self.expert_tensor_bytes(layer);
+                candidates.push((c, layer, e, bytes));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        let budget = max_bytes / 10 * 9;
+        let mut chosen = Vec::new();
+        let mut total = 0usize;
+        for (c, layer, e, bytes) in candidates {
+            if total + bytes > budget {
+                continue;
+            }
+            total += bytes;
+            chosen.push((c, layer, e));
+            if total >= budget {
+                break;
+            }
+        }
+        if chosen.is_empty() {
+            return Ok(0);
+        }
+        let loaded: Vec<(u32, usize, usize, Arc<CachedExpert>)> = chosen
+            .par_iter()
+            .map(|&(c, layer, e)| {
+                let ce = self.load_expert(layer, e)?;
+                Ok((c, layer, e, Arc::new(ce)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut cache = self.expert_cache.lock().unwrap();
+        let mut n = 0usize;
+        for (c, layer, e, arc) in loaded {
+            if cache.bytes + arc.bytes > cache.max_bytes {
+                continue;
+            }
+            cache.clock += 1;
+            let last = cache.clock;
+            cache.bytes += arc.bytes;
+            cache.entries.insert(
+                (layer, e),
+                CacheEntry {
+                    expert: arc,
+                    freq: c,
+                    last,
+                },
+            );
+            cache.lfu.insert((c, last), (layer, e));
+            n += 1;
+        }
+        Ok(n)
     }
 
     pub fn new_state(&self, max_seq: usize) -> Result<Qwen4State> {
@@ -509,28 +690,31 @@ impl Qwen4Model {
     fn get_experts(&self, layer: usize, selected: &[usize]) -> Result<Vec<Arc<CachedExpert>>> {
         let mut cache = self.expert_cache.lock().unwrap();
         let max_bytes = cache.max_bytes;
-        let mut result: Vec<Option<Arc<CachedExpert>>> = Vec::with_capacity(selected.len());
+        let n_expert = cache.n_expert;
+        let base = layer * n_expert;
+        for &e in selected {
+            let slot = &mut cache.freq_counts[base + e];
+            *slot = slot.saturating_add(1);
+        }
+        let mut result: Vec<Option<Arc<CachedExpert>>> = vec![None; selected.len()];
         let mut missing_pos: Vec<(usize, usize)> = Vec::new();
         for (pos, &e) in selected.iter().enumerate() {
             if max_bytes > 0 {
-                let new_ts = cache.tick + 1;
-                let hit = if let Some((arc, ts)) = cache.entries.get_mut(&(layer, e)) {
-                    let old_ts = *ts;
-                    *ts = new_ts;
-                    Some((old_ts, arc.clone()))
-                } else {
-                    None
-                };
-                if let Some((old_ts, arc)) = hit {
-                    cache.tick = new_ts;
-                    cache.lru.remove(&old_ts);
-                    cache.lru.insert(new_ts, (layer, e));
+                let new_last = cache.clock + 1;
+                if let Some(entry) = cache.entries.get_mut(&(layer, e)) {
+                    let old_key = (entry.freq, entry.last);
+                    entry.freq = entry.freq.saturating_add(1);
+                    entry.last = new_last;
+                    let arc = entry.expert.clone();
+                    let new_freq = entry.freq;
+                    cache.clock = new_last;
+                    cache.lfu.remove(&old_key);
+                    cache.lfu.insert((new_freq, new_last), (layer, e));
                     cache.hits += 1;
-                    result.push(Some(arc));
+                    result[pos] = Some(arc);
                     continue;
                 }
             }
-            result.push(None);
             missing_pos.push((pos, e));
         }
         if !missing_pos.is_empty() {
@@ -542,22 +726,44 @@ impl Qwen4Model {
                 let ce = Arc::new(res?);
                 cache.misses += 1;
                 if max_bytes >= ce.bytes {
-                    while cache.bytes + ce.bytes > max_bytes && !cache.entries.is_empty() {
-                        let victim = cache.lru.pop_first().map(|(_, key)| key);
-                        if let Some(k) = victim {
-                            if let Some((old, _)) = cache.entries.remove(&k) {
-                                cache.bytes -= old.bytes;
-                            }
+                    let new_freq = cache.freq_counts[base + e].max(1);
+                    let mut admit = true;
+                    if cache.bytes + ce.bytes > max_bytes {
+                        // LFU admission: a cold/rare expert never evicts a hotter one.
+                        let min_freq = cache
+                            .lfu
+                            .first_key_value()
+                            .map(|(&(f, _), _)| f)
+                            .unwrap_or(0);
+                        if new_freq < min_freq {
+                            admit = false;
                         } else {
-                            break;
+                            while cache.bytes + ce.bytes > max_bytes {
+                                let Some((_, victim_key)) = cache.lfu.pop_first() else {
+                                    break;
+                                };
+                                if let Some(old) = cache.entries.remove(&victim_key) {
+                                    cache.bytes -= old.expert.bytes;
+                                }
+                            }
+                            if cache.bytes + ce.bytes > max_bytes {
+                                admit = false;
+                            }
                         }
                     }
-                    if cache.bytes + ce.bytes <= max_bytes {
-                        cache.tick += 1;
-                        let ts = cache.tick;
+                    if admit {
+                        cache.clock += 1;
+                        let last = cache.clock;
                         cache.bytes += ce.bytes;
-                        cache.entries.insert((layer, e), (ce.clone(), ts));
-                        cache.lru.insert(ts, (layer, e));
+                        cache.entries.insert(
+                            (layer, e),
+                            CacheEntry {
+                                expert: ce.clone(),
+                                freq: new_freq,
+                                last,
+                            },
+                        );
+                        cache.lfu.insert((new_freq, last), (layer, e));
                     }
                 }
                 result[pos] = Some(ce);
@@ -608,7 +814,7 @@ impl Qwen4Model {
         let head_dim = c.n_embd_per_layer;
         let mut out = vec![0.0f32; n_heads * head_dim];
         let row_bytes = table.ty.row_bytes(head_dim)?;
-        let all_bytes = self.wd.tensor_bytes(table)?;
+        let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(n_heads);
         for n in 2..=c.n_gram {
             let mut mixed = 0u64;
             for j in 0..n {
@@ -618,17 +824,24 @@ impl Qwen4Model {
             for g in 0..c.per_gram_heads {
                 let h = base + g;
                 let row = (mixed % c.ple_head_vocab_sizes[h] + c.ple_head_offsets[h]) as usize;
-                let start = row * row_bytes;
-                if start + row_bytes > all_bytes.len() {
-                    bail!("PLE table row {row} out of bounds");
-                }
-                let slice = &all_bytes[start..start + row_bytes];
-                dequant_row(
-                    table.ty,
-                    slice,
-                    &mut out[h * head_dim..(h + 1) * head_dim],
-                )?;
+                jobs.push((h, row));
             }
+        }
+        let ty = table.ty;
+        let base_off = table.offset;
+        let vals: Vec<Result<Vec<f32>>> = jobs
+            .par_iter()
+            .map(|&(_h, row)| {
+                let off = base_off + (row * row_bytes) as u64;
+                let raw = self.wd.read_range(off, row_bytes)?;
+                let mut v = vec![0.0f32; head_dim];
+                dequant_row(ty, &raw, &mut v)?;
+                Ok(v)
+            })
+            .collect();
+        for ((h, _row), v) in jobs.iter().zip(vals) {
+            let v = v?;
+            out[*h * head_dim..(*h + 1) * head_dim].copy_from_slice(&v);
         }
         Ok(out)
     }
@@ -723,7 +936,13 @@ impl Qwen4Model {
                 xn[s * n_embd + e] = n[e] * g[e];
             }
         }
-        let lo_inject = ops::matvec(&self.wd, &w.down_inject, &xn)?;
+        let lo_inject = ops::matvec_q4_0_rows(
+            &w.down,
+            w.down_rows,
+            w.down_blocks,
+            &xn,
+            w.down_tail.as_deref().map(|t| (t, w.down_tail_cols)),
+        )?;
         let inv_hc = 1.0f32 / hc as f32;
         let n_lo = c.hc_low_rank;
         let mut lo = vec![0.0f32; n_lo];
@@ -735,7 +954,7 @@ impl Qwen4Model {
         } else {
             vec![0.0f32; hc]
         };
-        let gate = ops::matvec(&self.wd, &w.up, &lo)?;
+        let gate = ops::matvec_q4_0_rows(&w.up, w.up_rows, w.up_blocks, &lo, None)?;
         if gate.len() != hc_dim {
             bail!("hc gate size mismatch {} != {}", gate.len(), hc_dim);
         }
@@ -773,7 +992,29 @@ impl Qwen4Model {
     ) -> Result<Vec<f32>> {
         let c = &self.config;
         let eps = c.eps;
-        let qkvz = ops::matvec(&self.wd, &w.qkv_gate, x)?;
+        let qkv_bytes = self.wd.tensor_bytes(&w.qkv_gate)?;
+        let ba_bytes = self.wd.tensor_bytes(&w.ssm_beta_alpha)?;
+        let proj = ops::matvec_multi(&[
+            ops::RawSpec {
+                name: &w.qkv_gate.name,
+                ty: w.qkv_gate.ty,
+                cols: w.qkv_gate.cols(),
+                rows: w.qkv_gate.rows(),
+                bytes: qkv_bytes,
+                x,
+            },
+            ops::RawSpec {
+                name: &w.ssm_beta_alpha.name,
+                ty: w.ssm_beta_alpha.ty,
+                cols: w.ssm_beta_alpha.cols(),
+                rows: w.ssm_beta_alpha.rows(),
+                bytes: ba_bytes,
+                x,
+            },
+        ])?;
+        let mut proj_it = proj.into_iter();
+        let qkvz = proj_it.next().context("missing qkv_gate output")?;
+        let ba = proj_it.next().context("missing beta_alpha output")?;
         let n_q = c.n_k_heads * c.ssm_state;
         let n_v = c.n_v_heads * c.ssm_state;
         let qkv_dim = 2 * n_q + n_v;
@@ -782,7 +1023,6 @@ impl Qwen4Model {
         }
         let qkv = &qkvz[..qkv_dim];
         let z = &qkvz[qkv_dim..];
-        let ba = ops::matvec(&self.wd, &w.ssm_beta_alpha, x)?;
         if ba.len() != 2 * c.n_v_heads {
             bail!("qwen4 beta_alpha output {} != {}", ba.len(), 2 * c.n_v_heads);
         }
@@ -820,30 +1060,55 @@ impl Qwen4Model {
         }
         let mut out = vec![0.0f32; n_v];
         let scale = 1.0f32 / (hdim as f32).sqrt();
-        for h in 0..c.n_v_heads {
-            let kh = h % c.n_k_heads;
-            let qh = &q[kh * hdim..(kh + 1) * hdim];
-            let khv = &kk[kh * hdim..(kh + 1) * hdim];
-            let vh = &v[h * hdim..(h + 1) * hdim];
-            let d = decay[h];
-            let b = beta[h];
-            let base = h * hdim * hdim;
-            for j in 0..hdim {
-                let row = &mut ssm_state[base + j * hdim..base + (j + 1) * hdim];
-                let mut pred = 0.0f32;
-                for i in 0..hdim {
-                    let s = row[i] * d;
-                    row[i] = s;
-                    pred += s * khv[i];
+        if cfg!(target_arch = "aarch64") && hdim % 8 == 0 {
+            use rayon::prelude::*;
+            let n_k_heads = c.n_k_heads;
+            let hd = hdim;
+            ssm_state
+                .par_chunks_mut(hd * hd)
+                .zip(out.par_chunks_mut(hd))
+                .enumerate()
+                .for_each(|(h, (st, och))| {
+                    let kh = h % n_k_heads;
+                    let qh = &q[kh * hd..(kh + 1) * hd];
+                    let khv = &kk[kh * hd..(kh + 1) * hd];
+                    let vh = &v[h * hd..(h + 1) * hd];
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        gdn_head_step_neon(st, qh, khv, vh, och, decay[h], beta[h], scale, hd);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let _ = (st, qh, khv, vh, och);
+                        unreachable!();
+                    }
+                });
+        } else {
+            for h in 0..c.n_v_heads {
+                let kh = h % c.n_k_heads;
+                let qh = &q[kh * hdim..(kh + 1) * hdim];
+                let khv = &kk[kh * hdim..(kh + 1) * hdim];
+                let vh = &v[h * hdim..(h + 1) * hdim];
+                let d = decay[h];
+                let b = beta[h];
+                let base = h * hdim * hdim;
+                for j in 0..hdim {
+                    let row = &mut ssm_state[base + j * hdim..base + (j + 1) * hdim];
+                    let mut pred = 0.0f32;
+                    for i in 0..hdim {
+                        let s = row[i] * d;
+                        row[i] = s;
+                        pred += s * khv[i];
+                    }
+                    let delta = (vh[j] - pred) * b;
+                    let mut att = 0.0f32;
+                    for i in 0..hdim {
+                        let s = row[i] + delta * khv[i];
+                        row[i] = s;
+                        att += s * qh[i];
+                    }
+                    out[h * hdim + j] = att * scale;
                 }
-                let delta = (vh[j] - pred) * b;
-                let mut att = 0.0f32;
-                for i in 0..hdim {
-                    let s = row[i] + delta * khv[i];
-                    row[i] = s;
-                    att += s * qh[i];
-                }
-                out[h * hdim + j] = att * scale;
             }
         }
         // Qwen4 gated RMSNorm uses a sigmoid gate (qwen3.5 uses silu).
@@ -878,8 +1143,36 @@ impl Qwen4Model {
         let idx_d = c.indexer_head_dim;
         let kpool = c.kpool;
 
+        // All five projections read the same input: run them in one row-parallel
+        // pool so activations are quantized once and Rayon barriers are amortized.
+        let proj_bytes = [
+            self.wd.tensor_bytes(&w.idx_k_proj)?,
+            self.wd.tensor_bytes(&w.idx_q_proj)?,
+            self.wd.tensor_bytes(&w.wq)?,
+            self.wd.tensor_bytes(&w.wk)?,
+            self.wd.tensor_bytes(&w.wv)?,
+        ];
+        let proj_tensors = [&w.idx_k_proj, &w.idx_q_proj, &w.wq, &w.wk, &w.wv];
+        let proj_specs: Vec<ops::RawSpec> = proj_tensors
+            .iter()
+            .zip(proj_bytes.iter())
+            .map(|(t, bytes)| ops::RawSpec {
+                name: &t.name,
+                ty: t.ty,
+                cols: t.cols(),
+                rows: t.rows(),
+                bytes,
+                x,
+            })
+            .collect();
+        let mut proj_out = ops::matvec_multi(&proj_specs)?.into_iter();
+        let k_raw = proj_out.next().context("missing indexer k_proj")?;
+        let qidx = proj_out.next().context("missing indexer q_proj")?;
+        let qg = proj_out.next().context("missing attn_q")?;
+        let k = proj_out.next().context("missing attn_k")?;
+        let v = proj_out.next().context("missing attn_v")?;
+
         // --- QSA lightning indexer ---
-        let k_raw = ops::matvec(&self.wd, &w.idx_k_proj, x)?;
         if k_raw.len() != idx_d {
             bail!("indexer k_proj output {} != {}", k_raw.len(), idx_d);
         }
@@ -908,7 +1201,6 @@ impl Qwen4Model {
         }
         let n_pool = *pooled_count;
 
-        let qidx = ops::matvec(&self.wd, &w.idx_q_proj, x)?;
         if qidx.len() != idx_h * idx_d {
             bail!("indexer q_proj output {} != {}", qidx.len(), idx_h * idx_d);
         }
@@ -957,9 +1249,6 @@ impl Qwen4Model {
         }
 
         // --- dense GQA attention over selected cells ---
-        let qg = ops::matvec(&self.wd, &w.wq, x)?;
-        let k = ops::matvec(&self.wd, &w.wk, x)?;
-        let v = ops::matvec(&self.wd, &w.wv, x)?;
         if qg.len() != n_head * 2 * hd {
             bail!("qwen4 attn_q output {} != {}", qg.len(), n_head * 2 * hd);
         }
@@ -1021,20 +1310,12 @@ impl Qwen4Model {
         ops::matvec(&self.wd, &w.wo, &attn_out)
     }
 
-    fn ffn_shared(&self, w: &MoeWeights, x: &[f32]) -> Result<Vec<f32>> {
-        let g = ops::matvec(&self.wd, &w.gate_shexp, x)?;
-        let u = ops::matvec(&self.wd, &w.up_shexp, x)?;
-        let mut mid = g;
-        for (m, uu) in mid.iter_mut().zip(u.iter()) {
-            *m = ops::silu(*m) * *uu;
-        }
-        ops::matvec(&self.wd, &w.down_shexp, &mid)
-    }
-
     fn moe(&self, layer: usize, w: &MoeWeights, x: &[f32]) -> Result<Vec<f32>> {
+        let t_moe = std::env::var_os("MEOWAI_QWEN4_TIME").is_some().then(Instant::now);
         let c = &self.config;
         let n_embd = c.n_embd;
         let router = ops::matvec(&self.wd, &w.gate_inp, x)?;
+        if let Some(t) = t_moe { q4_moe_add(0, t); }
         if router.len() != c.n_expert {
             bail!("router output {} != {}", router.len(), c.n_expert);
         }
@@ -1043,20 +1324,38 @@ impl Qwen4Model {
         let mut idx: Vec<usize> = (0..c.n_expert).collect();
         idx.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
         let selected = &idx[..c.n_expert_used];
+        if let Ok(path) = std::env::var("MEOWAI_EXPERT_LOG") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let line: Vec<String> = selected.iter().map(|e| e.to_string()).collect();
+                let _ = writeln!(f, "{layer} {}", line.join(","));
+            }
+        }
         let mut wsum = 0.0f32;
         for &e in selected {
             wsum += probs[e];
         }
         let wsum = wsum.max(6.103515625e-5);
 
+        let t_get = Instant::now();
         let cached = self.get_experts(layer, selected)?;
+        if t_moe.is_some() { q4_moe_add(1, t_get); }
         let gate_cols = w.gate_exps.cols();
         let gate_rows = w.gate_exps.rows();
         let up_cols = w.up_exps.cols();
         let up_rows = w.up_exps.rows();
         let down_cols = w.down_exps.cols();
         let down_rows = w.down_exps.rows();
-        let mut gu_specs: Vec<ops::RawSpec> = Vec::with_capacity(cached.len() * 2);
+        let sh_gate_cols = w.gate_shexp.cols();
+        let sh_gate_rows = w.gate_shexp.rows();
+        let sh_up_cols = w.up_shexp.cols();
+        let sh_up_rows = w.up_shexp.rows();
+        let sh_down_cols = w.down_shexp.cols();
+        let sh_down_rows = w.down_shexp.rows();
+        let sh_gate_bytes = self.wd.tensor_bytes(&w.gate_shexp)?;
+        let sh_up_bytes = self.wd.tensor_bytes(&w.up_shexp)?;
+        let sh_down_bytes = self.wd.tensor_bytes(&w.down_shexp)?;
+        let mut gu_specs: Vec<ops::RawSpec> = Vec::with_capacity(cached.len() * 2 + 2);
         for ce in &cached {
             gu_specs.push(ops::RawSpec {
                 name: &w.gate_exps.name,
@@ -1075,7 +1374,25 @@ impl Qwen4Model {
                 x,
             });
         }
+        gu_specs.push(ops::RawSpec {
+            name: &w.gate_shexp.name,
+            ty: w.gate_shexp.ty,
+            cols: sh_gate_cols,
+            rows: sh_gate_rows,
+            bytes: sh_gate_bytes,
+            x,
+        });
+        gu_specs.push(ops::RawSpec {
+            name: &w.up_shexp.name,
+            ty: w.up_shexp.ty,
+            cols: sh_up_cols,
+            rows: sh_up_rows,
+            bytes: sh_up_bytes,
+            x,
+        });
+        let t_gu = Instant::now();
         let gu_out = ops::matvec_multi(&gu_specs)?;
+        if t_moe.is_some() { q4_moe_add(2, t_gu); }
         let mut mids: Vec<Vec<f32>> = Vec::with_capacity(cached.len());
         let mut gu_iter = gu_out.into_iter();
         for _ in 0..cached.len() {
@@ -1087,7 +1404,13 @@ impl Qwen4Model {
             }
             mids.push(mid);
         }
-        let mut down_specs: Vec<ops::RawSpec> = Vec::with_capacity(cached.len());
+        let sh_g = gu_iter.next().context("missing shared gate output")?;
+        let sh_u = gu_iter.next().context("missing shared up output")?;
+        let mut sh_mid = sh_g;
+        for (m, uu) in sh_mid.iter_mut().zip(sh_u.iter()) {
+            *m = ops::silu(*m) * *uu;
+        }
+        let mut down_specs: Vec<ops::RawSpec> = Vec::with_capacity(cached.len() + 1);
         for (ce, mid) in cached.iter().zip(mids.iter()) {
             down_specs.push(ops::RawSpec {
                 name: &w.down_exps.name,
@@ -1098,21 +1421,27 @@ impl Qwen4Model {
                 x: mid,
             });
         }
+        down_specs.push(ops::RawSpec {
+            name: &w.down_shexp.name,
+            ty: w.down_shexp.ty,
+            cols: sh_down_cols,
+            rows: sh_down_rows,
+            bytes: sh_down_bytes,
+            x: &sh_mid,
+        });
+        let t_down = Instant::now();
         let down_out = ops::matvec_multi(&down_specs)?;
+        if t_moe.is_some() { q4_moe_add(3, t_down); }
         let mut out = vec![0.0f32; n_embd];
-        for ((&e, down), _) in selected
-            .iter()
-            .zip(down_out.iter())
-            .zip(cached.iter())
-        {
+        for (&e, down) in selected.iter().zip(down_out.iter()) {
             let weight = probs[e] / wsum;
             for (o, d) in out.iter_mut().zip(down.iter()) {
                 *o += weight * *d;
             }
         }
         // shared expert with its own scalar sigmoid gate
-        let sh = self.ffn_shared(w, x)?;
         let sgate = ops::sigmoid(ops::dot(&w.gate_inp_shexp, x));
+        let sh = &down_out[cached.len()];
         for (o, s) in out.iter_mut().zip(sh.iter()) {
             *o += sgate * *s;
         }
@@ -1208,6 +1537,57 @@ impl Qwen4Model {
     }
 }
 
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn gdn_head_step_neon(
+    state: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    out: &mut [f32],
+    decay: f32,
+    beta: f32,
+    scale: f32,
+    hd: usize,
+) {
+    use std::arch::aarch64::*;
+    let dv = vdupq_n_f32(decay);
+    let sp = state.as_mut_ptr();
+    let qp = q.as_ptr();
+    let kp = k.as_ptr();
+    for j in 0..hd {
+        let row = sp.add(j * hd);
+        let mut pred0 = vdupq_n_f32(0.0);
+        let mut pred1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        while i + 8 <= hd {
+            let r0 = vmulq_f32(vld1q_f32(row.add(i)), dv);
+            let r1 = vmulq_f32(vld1q_f32(row.add(i + 4)), dv);
+            vst1q_f32(row.add(i), r0);
+            vst1q_f32(row.add(i + 4), r1);
+            pred0 = vfmaq_f32(pred0, r0, vld1q_f32(kp.add(i)));
+            pred1 = vfmaq_f32(pred1, r1, vld1q_f32(kp.add(i + 4)));
+            i += 8;
+        }
+        let pred = vaddvq_f32(vaddq_f32(pred0, pred1));
+        let delta = vdupq_n_f32((*v.get_unchecked(j) - pred) * beta);
+        let mut att0 = vdupq_n_f32(0.0);
+        let mut att1 = vdupq_n_f32(0.0);
+        i = 0;
+        while i + 8 <= hd {
+            let r0 = vfmaq_f32(vld1q_f32(row.add(i)), delta, vld1q_f32(kp.add(i)));
+            let r1 = vfmaq_f32(vld1q_f32(row.add(i + 4)), delta, vld1q_f32(kp.add(i + 4)));
+            vst1q_f32(row.add(i), r0);
+            vst1q_f32(row.add(i + 4), r1);
+            att0 = vfmaq_f32(att0, r0, vld1q_f32(qp.add(i)));
+            att1 = vfmaq_f32(att1, r1, vld1q_f32(qp.add(i + 4)));
+            i += 8;
+        }
+        *out.get_unchecked_mut(j) = vaddvq_f32(vaddq_f32(att0, att1)) * scale;
+    }
+}
+
 pub struct Qwen4State {
     pub pos: usize,
     pub max_seq: usize,
@@ -1225,6 +1605,14 @@ pub struct Qwen4State {
     prev2: Option<u32>,
 }
 
+pub static Q4_MOE_TIME: [AtomicU64; 5] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+pub const Q4_MOE_NAMES: [&str; 5] = ["router", "experts_get", "gu", "down", "shared"];
+#[inline]
+fn q4_moe_add(i: usize, t: Instant) {
+    Q4_MOE_TIME[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
 pub static Q4_TIME: [AtomicU64; 8] = [
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
@@ -1234,6 +1622,10 @@ pub const Q4_TIME_NAMES: [&str; 8] = ["ple", "hc_mix", "recurrent", "full_attn",
 fn q4_add(i: usize, t: Instant) {
     Q4_TIME[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
+pub fn q4_reset_timings() {
+    for a in Q4_TIME.iter() { a.store(0, Ordering::Relaxed); }
+    for a in Q4_MOE_TIME.iter() { a.store(0, Ordering::Relaxed); }
+}
 pub fn q4_dump_timings(calls: usize) {
     if std::env::var_os("MEOWAI_QWEN4_TIME").is_none() { return; }
     let total = Q4_TIME[6].load(Ordering::Relaxed) as f64 / 1e6;
@@ -1242,6 +1634,10 @@ pub fn q4_dump_timings(calls: usize) {
         if i == 6 { continue; }
         let ms = Q4_TIME[i].load(Ordering::Relaxed) as f64 / 1e6;
         eprintln!("  {name:10} {ms:8.1} ms  ({:5.1}%)", 100.0 * ms / total.max(1e-9));
+    }
+    for (i, name) in Q4_MOE_NAMES.iter().enumerate() {
+        let ms = Q4_MOE_TIME[i].load(Ordering::Relaxed) as f64 / 1e6;
+        eprintln!("  moe/{name:11} {ms:8.1} ms ({:5.1}%)", 100.0 * ms / total.max(1e-9));
     }
     if let Some(stats) = Q4_CACHE_STATS.get() {
         let (h, m, bytes, maxb) = *stats;

@@ -550,8 +550,8 @@ impl Engine {
                     let ram_mib = (hw.total_ram_bytes / (1024 * 1024)) as u32;
                     ram_mib
                         .saturating_sub(cfg.reserve_ram_mib.min(u32::MAX as u64) as u32)
-                        .saturating_div(4)
-                        .clamp(1024, 4096)
+                        .saturating_div(2)
+                        .clamp(1024, 6144)
                 });
             let mode = if fit.is_moe {
                 stream::EngineMode::Stream
