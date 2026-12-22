@@ -42,6 +42,21 @@ Created and maintained by **[Asad Rashid (@ozrite)](https://github.com/ozrite)**
 
 ---
 
+---
+
+## 🧠 Context Streaming Engine — the signature idea
+
+Most local LLM apps stop at the model's loaded context window (or quietly forget the start of the chat). MeowAI separates **conversation memory** from **the active window**:
+
+1. **Page** — chats and a compact temporal entity graph live on disk in `~/.meowai/context` (default memory limit 1,048,576 tokens; 2 GB budget).
+2. **Keep** — the newest turns stay verbatim inside a fixed share of the prompt budget.
+3. **Recall** — a 2-hop walk over the entity graph streams back the 1–3 older turns that answer your question (BM25 keyword search only as fallback), plus a short archive digest.
+4. **Stream** — every reply reports `ctx … tok · … paged · … recalled · graph … ent · 2-hop · 0.7 ms`; the transcript is never truncated.
+
+**v0.10.0 before → after** on a 4,000-message / ~646K-token archive with 8 questions: prompt tokens **13,680 → 8,049 (−41%)**, warm recall **4.86 → 0.75 ms (6.5×)**, graph append **~60 → 2.6 ms (23×)**, recalled passages **31.6 → 1.13 messages**, accuracy **7/7 both**, spurious recalls **1 → 0**.
+
+> **Is it a new idea?** The ingredients are not — memory paging ([MemGPT/Letta](https://arxiv.org/abs/2310.08560)), temporal knowledge graphs (Zep/Graphiti), retrieval over chat history and "streaming" in the [StreamingLLM](https://arxiv.org/abs/2309.17453) sense all predate this. To our knowledge, no mainstream local GGUF studio ships this exact deterministic, embedding-free, on-device **pager + 2-hop graph recall** design; we call it the **Context Streaming Engine**. Read the algorithm, prior-art notes and the reproducible before/after benchmark in [docs/context-engine.md](docs/context-engine.md) (`scripts/ctx-bench/`).
+
 ## A real run, not a render
 
 Measured on the author's Apple M3, **16 GB unified RAM**, 8 cores, macOS 26 — installed release build:

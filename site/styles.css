@@ -381,3 +381,13 @@ footer { border-top: 1px solid var(--border); padding: 44px 0 26px; background: 
   *, *::before, *::after { animation: none !important; transition: none !important; }
   html { scroll-behavior: auto; }
 }
+
+
+/* ---- Context Streaming Engine spotlight ---- */
+#context .ctx-grid { margin-top: 22px; }
+#context .ctx-grid .bench-card { min-height: 100%; }
+#context .ctx-steps { counter-reset: ctx; list-style: none; padding: 0; margin: 26px 0 18px; display: grid; gap: 10px; }
+#context .ctx-steps li { counter-increment: ctx; position: relative; padding: 13px 16px 13px 52px; border-radius: 14px; border: 1px solid rgba(140, 150, 180, .22); background: rgba(140, 150, 180, .06); line-height: 1.55; }
+#context .ctx-steps li::before { content: counter(ctx); position: absolute; left: 14px; top: 12px; width: 24px; height: 24px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 12px; color: #fff; background: linear-gradient(135deg, #a78bfa, #5eead4); }
+#context .ctx-steps li b { margin-right: 4px; }
+#context .fine { max-width: 880px; }

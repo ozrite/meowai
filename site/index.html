@@ -34,6 +34,7 @@
     </button>
     <nav class="nav-links" id="nav-links" aria-label="Main">
       <a href="#features">Features</a>
+      <a href="#context">Context Engine</a>
       <a href="#benchmarks">Benchmarks</a>
       <a href="#screenshots">Screenshots</a>
       <a href="#install">Install</a>
@@ -68,6 +69,7 @@
           <li><b>6.2 tok/s</b><span>decode · Qwen4-35B-A3B IQ2_XXS (22.41 GB) on M3 16 GB</span></li>
           <li><b>63.6 tok/s</b><span>prompt eval · same measured run</span></li>
           <li><b>1 folder</b><span><code>~/.meowai</code> holds models, cache, ledger, logs</span></li>
+          <li><b>1M tokens</b><span>conversation memory via Context Streaming · −41% prompt tokens</span></li>
         </ul>
       </div>
       <div class="hero-shot">
@@ -89,6 +91,7 @@
       <span>Agent tools · MCP · skills</span>
       <span>6 themes × light/dark</span>
       <span>Doctor &amp; repair ledger</span>
+      <span>1M-token chats · graph memory</span>
       <span>llama.cpp runtime bundled</span>
     </div>
   </div>
@@ -180,6 +183,40 @@
           <p class="tag">Every byte tracked: pending → downloading → verifying → ready (or interrupted / failed / missing)</p>
         </article>
       </div>
+    </div>
+  </section>
+
+  <!-- CONTEXT STREAMING ENGINE -->
+  <section id="context">
+    <div class="wrap">
+      <div class="kicker">A MeowAI idea · local-first long-context memory</div>
+      <h2>Context Streaming Engine — 1M-token chats on a hardware-sized prompt.</h2>
+      <p class="section-lede">Most local studios stop when the loaded window fills, or silently drop old turns. MeowAI pages every chat to disk, remembers it as a temporal entity graph, and streams back only the passages your question needs — so long conversations keep working on small machines, and each turn gets lighter.</p>
+      <div class="bench-grid ctx-grid">
+        <div class="bench-card">
+          <div class="bench-big"><span class="grad">1M</span><small>tokens of conversation memory</small></div>
+          <p class="bench-note">Disk-backed transcripts and graph snapshots live in <code>~/.meowai/context</code>; nothing is ever truncated from the chat.</p>
+        </div>
+        <div class="bench-card">
+          <div class="bench-big"><span class="grad">−41%</span><small>prompt tokens per question</small></div>
+          <p class="bench-note">v0.9 → v0.10 on a 4,000-message / ~646K-token archive: 13,680 → 8,049 tokens sent, same 7/7 recall accuracy, 0 spurious hits.</p>
+        </div>
+        <div class="bench-card">
+          <div class="bench-big"><span class="grad">0.75 ms</span><small>warm graph recall</small></div>
+          <p class="bench-note">6.5× faster than before; new messages update the graph in 1–3 ms instead of a ~60 ms rebuild. No embeddings, no GPU time.</p>
+        </div>
+        <div class="bench-card">
+          <div class="bench-big"><span class="grad">32K</span><small>active window on Qwen4 · 16 GB M3</small></div>
+          <p class="bench-note">The model stays fast inside a hardware-sized window while old facts flow back over a 2-hop entity graph — e.g. bridging two old turns to answer “APRICOT-42”.</p>
+        </div>
+      </div>
+      <ol class="ctx-steps">
+        <li><b>Page</b> — full chats and graph snapshots live on disk under <code>~/.meowai/context</code> (2 GB / 1,000-chat budget, atomic private writes).</li>
+        <li><b>Keep</b> — the newest turns stay verbatim inside a fixed share of the prompt budget.</li>
+        <li><b>Recall</b> — a 2-hop walk over the entity graph pulls the 1–3 older turns that answer the question; keyword BM25 is only the fallback when the graph has no match, plus a small archive digest.</li>
+        <li><b>Stream</b> — every reply reports <code>ctx tokens · paged · recalled · graph entities · hops · ms</code>. Nothing is deleted; memory limit goes up to 1M tokens and the window grows with your RAM.</li>
+      </ol>
+      <p class="fine"><b>Honest prior art:</b> the ingredients are established — memory paging (MemGPT / Letta), temporal knowledge graphs (Zep / Graphiti), retrieval over chat history, and “streaming” in the StreamingLLM sense. MeowAI's contribution is the packaging: a deterministic, embedding-free, on-device pager + 2-hop graph recall built for local GGUF studios. <a href="https://github.com/ozrite/meowai/blob/main/docs/context-engine.md"><b>Read the technical write-up, prior-art notes and before/after benchmark →</b></a></p>
     </div>
   </section>
 

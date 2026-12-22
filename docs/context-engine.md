@@ -54,3 +54,38 @@ Chen's team uses?"* with **APRICOT-42** — a fact split across two old turns
 bridged by the graph (`graph 10 ent · 2-hop`, 22.8 tok/s). v0.10.0 keeps the
 same recall quality with far less prompt overhead, so first-token latency on
 long chats improves with every request.
+
+## Is Context Streaming new? (prior art, honestly)
+
+The ingredients are not new — the packaging and where it runs is what we
+believe is new.
+
+| Ingredient | Earlier work |
+| --- | --- |
+| Paging an LLM's memory out of the active context | **MemGPT / Letta** (2023, "LLM OS"): main context ↔ external storage with paging |
+| Retrieval over conversation history | LongMemEval, Mem0, RAG chat-memory stacks, built-in memory in hosted assistants |
+| Temporal knowledge graph memory | **Zep / Graphiti** (2025) temporal knowledge graphs for agents |
+| "Streaming" in inference | **StreamingLLM** (attention sinks for endless generation) and KV-cache streaming/paging in vLLM — a different problem from prompt paging |
+| Local GGUF studios | LM Studio, Unsloth Studio, Jan, Msty, Ollama UIs: chats are bounded by the loaded context or use a rolling window that drops old turns |
+
+**What MeowAI does differently — to our knowledge no mainstream local GGUF
+studio ships this exact design:**
+
+- **Deterministic, embedding-free prompt paging** on every turn: 58% recent
+  turns verbatim + 24% graph-first recall + ≤5% archive digest, all fitted
+  inside the active window minus the reply reserve, with a precision gate so
+  noise turns are skipped instead of padding the prompt.
+- **Local 2-hop temporal entity graph** built from entity extraction plus
+  co-occurrence/adjacency edges, updated incrementally in ~1–3 ms on a
+  4,000-message archive and stored beside the transcript in
+  `~/.meowai/context/graph/`.
+- **Zero extra models, GPU time or network**: no embedding model, no
+  cross-encoder, no cloud; runs in the browser and Tauri shell; MIT licensed.
+- **Disk-backed conversation memory** (up to 1,048,576 tokens) so a 16 GB
+  machine gets 1M-token chat memory while the model keeps its fast,
+  hardware-sized active window (32K on Qwen4-35B-A3B / 16 GB M3).
+
+We call this a **new engineering approach**, not a new research breakthrough.
+If you write about it, please cite MemGPT/Letta, Graphiti/Zep and
+StreamingLLM as related work — "Context Streaming Engine" is MeowAI's name for
+the combination.
