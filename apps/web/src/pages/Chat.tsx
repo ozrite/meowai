@@ -303,8 +303,9 @@ function loadSettings(): ChatSettings {
 const AGENT_SYSTEM = [
   "You are running inside MeowAI Agent mode on the user's computer.",
   "You can call the provided tools whenever they help: web_search, web_fetch and browser for anything on the internet; read_file, list_dir, write_file and run_command for local files in the user's home folder; and any connected MCP tools.",
-  "Use valid JSON arguments for every tool call. After tools return, either call another tool if needed, or give the user a clear final answer grounded in the tool results.",
-  "Never invent tool output. If a tool fails, say briefly what failed and try one sensible alternative when possible. Keep answers concise.",
+  "Work efficiently: you get at most 5 tool rounds for this reply. Start with ONE web_search (or one clear tool call). Use web_fetch only on specific result URLs that look relevant — never fetch news homepages or search pages just to browse, and fetch at most 2–3 pages total. Never call the same tool with the same arguments twice.",
+  "As soon as you have enough information, STOP calling tools and write the user a clear final answer grounded in the tool results (mention sources briefly).",
+  "Use valid JSON arguments for every tool call. Never invent tool output. If a tool fails, say briefly what failed, try one sensible alternative at most, then answer with what you have. Keep answers concise.",
 ].join(" ");
 
 function prettyToolOutput(output?: string, error?: string): string {
@@ -738,9 +739,12 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
           }))
         : undefined;
       const systemPrompt = [cfg.system.trim(), agentOn ? AGENT_SYSTEM : ""].filter(Boolean).join("\n\n");
-      const MAX_TOOL_ROUNDS = 4;
+      const MAX_TOOL_ROUNDS = 5;
+      const MAX_CALLS_PER_ROUND = 4;
       /** OpenAI-format assistant tool_call + tool result messages built this turn. */
       const toolTranscript: unknown[] = [];
+      /** Exact tool+arguments already executed this turn → never run twice. */
+      const seenToolCalls = new Map<string, number>();
       let hitRoundLimit = false;
 
       try {
@@ -862,22 +866,43 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
           if (abort.signal.aborted) break;
 
           if (roundCalls.length === 0 || !agentOn) break;
-          if (round === MAX_TOOL_ROUNDS) {
-            hitRoundLimit = true;
-            break;
-          }
 
-          // Execute the requested tool calls in order, showing each step in
-          // the assistant message while it runs.
+          // Answer every tool call the model asked for (OpenAI protocol). Past
+          // the round budget we do not execute more tools: we answer those
+          // calls with a budget note and then run one tools-off wrap-up round
+          // so the user still gets a clear answer instead of an error.
           const callEntries: ChatToolCall[] = roundCalls.map((c, i) => ({
             id: c.id || `call_${Date.now().toString(36)}_${round}_${i}`,
             name: c.name,
             arguments: c.arguments || "{}",
             pending: true,
           }));
+
+          if (round === MAX_TOOL_ROUNDS) {
+            hitRoundLimit = true;
+            toolTranscript.push({
+              role: "assistant",
+              content: "",
+              tool_calls: callEntries.map((tc) => ({
+                id: tc.id,
+                type: "function",
+                function: { name: tc.name, arguments: tc.arguments || "{}" },
+              })),
+            });
+            for (const tc of callEntries) {
+              toolTranscript.push({
+                role: "tool",
+                tool_call_id: tc.id,
+                content: JSON.stringify({
+                  note: "Tool budget for this turn is exhausted — tools are now paused. Write the final answer using the information already gathered above.",
+                }),
+              });
+            }
+            break;
+          }
+
           toolCalls.push(...callEntries);
           patchMessage(sid, assistantId, (m) => ({ ...m, ...snapshot(true) }), { persist: true });
-
           toolTranscript.push({
             role: "assistant",
             content: "",
@@ -888,45 +913,143 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             })),
           });
 
-          for (const tc of callEntries) {
+          let executed = 0;
+          let skipped = 0;
+          for (let ci = 0; ci < callEntries.length; ci++) {
+            const tc = callEntries[ci];
             if (abort.signal.aborted) break;
-            setPhase(`Running ${tc.name}…`);
-            const t0 = Date.now();
+            const key = `${tc.name}:${(tc.arguments || "{}").trim()}`;
             let outputJson: string;
-            let errMsg: string | undefined;
-            try {
-              let input: unknown = {};
+            if (ci >= MAX_CALLS_PER_ROUND) {
+              // Too many parallel calls this round — answer it with a note.
+              outputJson = JSON.stringify({
+                error: `Skipped: at most ${MAX_CALLS_PER_ROUND} tool calls run per round.`,
+              });
+              tc.pending = false;
+              tc.durationMs = 0;
+              tc.output = outputJson;
+              skipped++;
+            } else if (seenToolCalls.has(key)) {
+              // Exact repeat (e.g. fetching the same URL twice): don't hit the
+              // network again; tell the model to reuse the earlier result.
+              outputJson = JSON.stringify({
+                note: "Duplicate call skipped — reuse the earlier result for this tool and arguments.",
+              });
+              tc.pending = false;
+              tc.durationMs = 0;
+              tc.output = outputJson;
+              skipped++;
+              toolTranscript.push({
+                role: "tool",
+                tool_call_id: tc.id,
+                content: JSON.stringify({
+                  note: `Already called ${tc.name} with these exact arguments earlier in this reply. Reuse that result instead of calling it again.`,
+                }),
+              });
+              patchMessage(sid, assistantId, (m) => ({ ...m, ...snapshot(true) }), { persist: true });
+              continue;
+            } else {
+              setPhase(`Running ${tc.name}…`);
+              const t0 = Date.now();
+              let errMsg: string | undefined;
               try {
-                input = tc.arguments && tc.arguments.trim() ? JSON.parse(tc.arguments) : {};
-              } catch {
-                throw new Error(`Invalid JSON arguments for ${tc.name}: ${(tc.arguments || "").slice(0, 160)}`);
-              }
-              const res = await api.callTool(tc.name, input);
-              if (res.ok) {
-                outputJson = JSON.stringify(res.result ?? null);
-              } else {
-                errMsg = res.error || `${tc.name} failed`;
+                let input: unknown = {};
+                try {
+                  input = tc.arguments && tc.arguments.trim() ? JSON.parse(tc.arguments) : {};
+                } catch {
+                  throw new Error(`Invalid JSON arguments for ${tc.name}: ${(tc.arguments || "").slice(0, 160)}`);
+                }
+                const res = await api.callTool(tc.name, input);
+                if (res.ok) {
+                  outputJson = JSON.stringify(res.result ?? null);
+                  seenToolCalls.set(key, Date.now());
+                } else {
+                  errMsg = res.error || `${tc.name} failed`;
+                  outputJson = JSON.stringify({ error: errMsg });
+                }
+              } catch (e) {
+                errMsg = errText(e);
                 outputJson = JSON.stringify({ error: errMsg });
               }
-            } catch (e) {
-              errMsg = errText(e);
-              outputJson = JSON.stringify({ error: errMsg });
+              tc.pending = false;
+              if (abort.signal.aborted) {
+                tc.error = errMsg ?? "Stopped before the tool answered.";
+                break;
+              }
+              tc.durationMs = Date.now() - t0;
+              tc.output = outputJson;
+              if (errMsg) tc.error = errMsg;
+              executed++;
             }
-            tc.pending = false;
-            if (abort.signal.aborted) {
-              tc.error = errMsg ?? "Stopped before the tool answered.";
-              break;
-            }
-            tc.durationMs = Date.now() - t0;
-            tc.output = outputJson;
-            if (errMsg) tc.error = errMsg;
             const toolContent = outputJson.length > 6000 ? `${outputJson.slice(0, 6000)}… [truncated]` : outputJson;
             toolTranscript.push({ role: "tool", tool_call_id: tc.id, content: toolContent });
             patchMessage(sid, assistantId, (m) => ({ ...m, ...snapshot(true) }), { persist: true });
           }
           if (abort.signal.aborted) break;
+          // Nothing new happened this round (only duplicates / over-cap calls):
+          // stop looping and let the forced wrap-up write the answer.
+          if (executed === 0 && skipped > 0) {
+            hitRoundLimit = true;
+            break;
+          }
           setPhase("Reading tool results…");
           setLive({ textLen: content.length + reasoning.length });
+        }
+
+        // Forced wrap-up: if the model still wanted tools after the round
+        // budget (or only repeated calls), run ONE final request with tools
+        // disabled so it must answer from what it already gathered.
+        if (hitRoundLimit && !abort.signal.aborted) {
+          setPhase("Writing final answer (tools paused)…");
+          const wrapStart = Date.now();
+          genStart = wrapStart;
+          content = "";
+          try {
+            await streamChat(
+              targetModelId,
+              wireForModel,
+              abort.signal,
+              {
+                onReasoning: (t) => {
+                  reasoning += t;
+                  setLive({ textLen: reasoning.length });
+                  flushSoon();
+                },
+                onDelta: (t) => {
+                  if (firstTokenMs === null) firstTokenMs = Date.now() - wrapStart;
+                  content += t;
+                  setLive({ textLen: content.length + reasoning.length });
+                  flushSoon();
+                },
+                onUsage: (u) => {
+                  if (typeof u.promptTokens === "number") promptTokens = u.promptTokens;
+                  if (typeof u.completionTokens === "number") completionTokens = (completionTokens ?? 0) + u.completionTokens;
+                },
+                onDone: () => undefined,
+              },
+              {
+                maxTokens: cfg.maxTokens,
+                temperature: cfg.temperature,
+                topP: cfg.topP,
+                topK: cfg.topK,
+                repeatPenalty: cfg.repeatPenalty,
+                seed: cfg.seed,
+                thinking: cfg.thinking,
+                system: [
+                  systemPrompt,
+                  pagedTurn.memoryNote,
+                  "The tool budget for this reply is exhausted and tools are now PAUSED. Do NOT request or describe further tool calls. Write the final answer now using only the information already gathered in the tool results above; if something could not be verified, say so briefly and answer with what you have.",
+                ]
+                  .filter(Boolean)
+                  .join("\n\n"),
+                extraMessages: toolTranscript.length ? [...toolTranscript] : undefined,
+              },
+            );
+            cancelFlush();
+            if (content.trim().length > 0) hitRoundLimit = false;
+          } catch {
+            /* aborted or failed wrap-up: the error path below reports it */
+          }
         }
 
         cancelFlush();
@@ -956,7 +1079,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
               ? estOut / (durationMs / 1000)
               : undefined;
         const errorNote = hitRoundLimit
-          ? `The model kept calling tools after ${MAX_TOOL_ROUNDS} rounds without writing an answer. Try a more specific request, turn Agent tools off, or raise output tokens.`
+          ? `The model used its ${MAX_TOOL_ROUNDS}-round tool budget and the forced wrap-up reply came back empty. Try a more specific request, turn Agent tools off, or raise max reply tokens.`
           : undefined;
 
         patchMessage(

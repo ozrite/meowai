@@ -22,8 +22,8 @@ code, not user data.
 
 | Extension id | Tool name | Group | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `builtin.web_search` | `web_search` | Internet | **on** | Search the web via DuckDuckGo HTML (no API key) → `{query, results:[{title,url,snippet}]}`. `query`, `maxResults` (1–10). |
-| `builtin.web_fetch` | `web_fetch` | Internet | **on** | Fetch a public URL with a 20 s timeout, strip HTML/scripts, collapse whitespace, return up to 12 000 chars of readable text. |
+| `builtin.web_search` | `web_search` | Internet | **on** | Async multi-provider search: **TinyFish TinySearch API** when `TINYFISH_API_KEY` is set, otherwise a parallel race of **Bing News RSS** (primary, ~0.6 s) with DuckDuckGo HTML/lite and optional `MEOWAI_SEARX_URL` (SearXNG JSON). Returns `{provider, query, results:[{title,url,snippet,source?}]}`. Inputs `query`, `maxResults` (1–10). Timeout `MEOWAI_SEARCH_TIMEOUT_SECS` (default 8). |
+| `builtin.web_fetch` | `web_fetch` | Internet | **on** | Fetch a public URL with a **streaming 2 MB cap** (oversized bodies stop early), strip HTML/scripts, collapse whitespace, return up to 12 000 chars of readable text. Timeout `MEOWAI_FETCH_TIMEOUT_SECS` (default 15). |
 | `builtin.browser` | `browser` | Browser | **on** | Drive a real headless Chrome/Chromium/Edge/Brave (`--headless=new --dump-dom`): `action: "read"` → rendered text, `"html"` → capped HTML, `"screenshot"` → PNG saved under `<home>/cache/browser/`. Override the binary with `MEOWAI_BROWSER`. |
 | `builtin.browser_open` | `browser_open` | Browser | **on** | Open an `http(s)` URL in the user's normal desktop browser (`open`, `xdg-open`, `cmd /C start`). |
 | `builtin.read_file` | `read_file` | Computer | **on** | Read a UTF-8 text file inside your home folder (max 16 000 chars; 64 KB read cap). |
@@ -43,7 +43,7 @@ code, not user data.
 - **API scope**: `POST /api/tools/call` requires the `extensions` scope (a
   chat-only API key cannot execute tools). `GET /api/tools` requires `chat`.
   The desktop session key has both, so the UI works out of the box.
-- **Bounded loop**: at most **4 tool rounds** per reply. Each tool result sent
+- **Bounded loop**: at most **5 tool rounds** per reply, followed by a forced no-tools wrap-up round that turns gathered results into a final answer. Up to 4 calls run per round; duplicate calls (same tool + same arguments) are answered with a reuse note instead of running twice. Each tool result sent
   back to the model is truncated at 6 000 characters. A round limit hit
   produces a friendly error instead of looping forever.
 - **Abort**: Stop interrupts the stream; a running tool call is marked stopped
@@ -64,7 +64,7 @@ code, not user data.
    called again to continue. History is persisted in the browser and rebuilt
    into valid `assistant(tool_calls) → tool → assistant` messages on later
    turns (and exported to API clients in the same shape).
-5. The loop stops on a final answer, abort, error, or after 4 tool rounds.
+5. The loop stops on a final answer, abort, error, or after 5 tool rounds (then a forced wrap-up round produces the final answer).
 
 ## MCP servers
 
@@ -128,8 +128,7 @@ curl -s http://127.0.0.1:18787/api/tools/call \
   tool reports a clear error if none is found.
 - The headless browser uses MeowAI's own profile under `<home>/cache/chrome-headless`
   and never touches your normal browser profile.
-- `web_search` scrapes DuckDuckGo's no-key HTML endpoint; if it is rate-limited
-  the tool returns an error the model can react to, and `web_fetch` can load a
+- `web_search` uses Bing News RSS as primary (~0.6 s, clean XML, no API key) raced in parallel against DuckDuckGo HTML/lite and an optional SearXNG instance (`MEOWAI_SEARX_URL`); if `TINYFISH_API_KEY` is set it calls the TinyFish TinySearch API with that key. Every result includes its `provider`. If all providers fail the tool returns a clear error the model can react to, and `web_fetch` can load a specific page directly.
   known URL directly.
 - Tool output is untrusted text. The agent system prompt tells the model to
   report facts from results, not invent them; still review actions like writes

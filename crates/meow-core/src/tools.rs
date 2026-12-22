@@ -11,6 +11,7 @@
 //! (shell, write_file) are disabled by default and must be enabled by the user.
 
 use anyhow::{anyhow, bail, Context, Result};
+use futures_util::StreamExt;
 use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -57,7 +58,7 @@ pub fn builtin_defs() -> Vec<BuiltinDef> {
             id: "builtin.web_search",
             name: "web_search",
             title: "Web search",
-            description: "Search the public web (DuckDuckGo) and return titles, URLs and snippets. Use this for current events, prices, releases, documentation lookups — anything that needs fresh internet information.",
+            description: "Search the public web and return ranked titles, URLs and snippets. Uses TinyFish TinySearch when TINYFISH_API_KEY is configured, otherwise races Bing RSS and DuckDuckGo in parallel. Use this for current events, prices, releases and documentation lookups — anything that needs fresh internet information.",
             group: "Internet",
             default_enabled: true,
             parameters: || {
@@ -346,6 +347,8 @@ fn normalize_url(input: &str) -> Result<String> {
 
 // ---- web_search ---------------------------------------------------------
 
+const MAX_SEARCH_RESULTS: usize = 12;
+
 fn html_decode(s: &str) -> String {
     let mut out = s
         .replace("&amp;", "&")
@@ -421,7 +424,6 @@ fn decode_redirect(href: &str) -> String {
             return dec.into_owned();
         }
     }
-    // Relative DDG links are not useful to the model.
     if url.starts_with('/') {
         format!("https://duckduckgo.com{}", url)
     } else {
@@ -429,24 +431,170 @@ fn decode_redirect(href: &str) -> String {
     }
 }
 
-async fn web_search(query: &str, max: usize) -> Result<Value> {
-    let q = query.trim();
-    if q.is_empty() {
-        bail!("query is required");
+fn search_timeout() -> Duration {
+    let secs = std::env::var("MEOWAI_SEARCH_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(8)
+        .clamp(3, 25);
+    Duration::from_secs(secs)
+}
+
+/// Strip HTML/CDATA/entities and collapse whitespace for a readable snippet.
+fn clean_text(text: &str, max: usize) -> String {
+    let no_cdata = text.replace("<![CDATA[", " ").replace("]]>", " ");
+    let decoded = html_decode(&no_cdata);
+    let stripped = strip_tags(&decoded);
+    truncate_chars(stripped.trim(), max).0
+}
+
+fn snippet_field(text: &str, max: usize) -> Value {
+    let clean = clean_text(text, max);
+    if clean.is_empty() {
+        Value::Null
+    } else {
+        Value::String(clean)
     }
-    let client = http_client()?;
+}
+
+// -- provider: Bing RSS (fast, keyless, clean XML) ------------------------
+
+fn parse_bing_rss(xml: &str, max: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Ok(item_re) = Regex::new(r"(?is)<item\b[^>]*>(.*?)</item>") else {
+        return out;
+    };
+    let tag = |block: &str, name: &str| -> String {
+        let pat = format!(r"(?is)<{name}\b[^>]*>(.*?)</{name}>");
+        Regex::new(&pat)
+            .ok()
+            .and_then(|re| re.captures(block).map(|c| c[1].to_string()))
+            .unwrap_or_default()
+    };
+    for caps in item_re.captures_iter(xml) {
+        let block = &caps[1];
+        let title = clean_text(&tag(block, "title"), 220);
+        let url = html_decode(tag(block, "link").trim());
+        if title.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let snippet = snippet_field(&tag(block, "description"), 360);
+        let mut obj = json!({ "title": title, "url": url, "snippet": snippet });
+        let date = clean_text(&tag(block, "pubDate"), 48);
+        if !date.is_empty() {
+            obj["date"] = Value::String(date);
+        }
+        out.push(obj);
+        if out.len() >= max {
+            break;
+        }
+    }
+    out
+}
+
+async fn bing_rss_search(client: &reqwest::Client, query: &str, max: usize) -> Result<Vec<Value>> {
+    let count = max.clamp(1, 50).to_string();
+    let resp = client
+        .get("https://www.bing.com/search")
+        .query(&[("q", query), ("format", "rss"), ("count", count.as_str())])
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .timeout(search_timeout())
+        .send()
+        .await
+        .context("Bing RSS request failed")?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("Bing RSS HTTP {}", status.as_u16());
+    }
+    let xml = resp.text().await.context("could not read Bing RSS")?;
+    Ok(parse_bing_rss(&xml, max))
+}
+
+// -- provider: TinyFish TinySearch (structured JSON API, key optional) ----
+
+fn parse_tinyfish(body: &Value, max: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(arr) = body.get("results").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for r in arr {
+        let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if title.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let mut obj = json!({
+            "title": truncate_chars(&title, 220).0,
+            "url": url,
+            "snippet": r.get("snippet").and_then(|v| v.as_str()).map(|s| snippet_field(s, 360)).unwrap_or(Value::Null),
+        });
+        if let Some(src) = r
+            .get("publisher")
+            .and_then(|v| v.as_str())
+            .or_else(|| r.get("site_name").and_then(|v| v.as_str()))
+        {
+            obj["source"] = Value::String(src.to_string());
+        }
+        if let Some(d) = r.get("date").and_then(|v| v.as_str()) {
+            obj["date"] = Value::String(d.to_string());
+        }
+        out.push(obj);
+        if out.len() >= max {
+            break;
+        }
+    }
+    out
+}
+
+async fn tinyfish_search(client: &reqwest::Client, query: &str, max: usize, key: &str) -> Result<Vec<Value>> {
+    let location = std::env::var("MEOWAI_SEARCH_LOCATION").unwrap_or_else(|_| "US".to_string());
+    let params = [
+        ("query", query),
+        ("location", location.as_str()),
+        ("language", "en"),
+        ("page", "0"),
+    ];
+    let resp = client
+        .get("https://api.search.tinyfish.ai")
+        .query(&params)
+        .header("X-API-Key", key)
+        .timeout(search_timeout())
+        .send()
+        .await
+        .context("TinyFish request failed")?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("message")
+                    .or_else(|| v.get("error"))
+                    .and_then(|e| e.as_str().map(|s| s.to_string()))
+            })
+            .unwrap_or_else(|| text.chars().take(120).collect());
+        bail!("TinyFish HTTP {}: {}", status.as_u16(), detail);
+    }
+    let body: Value = serde_json::from_str(&text).context("TinyFish returned invalid JSON")?;
+    Ok(parse_tinyfish(&body, max))
+}
+
+// -- provider: DuckDuckGo HTML / Lite (legacy fallback) --------------------
+
+async fn ddg_search(client: &reqwest::Client, q: &str, max: usize) -> Result<Vec<Value>> {
     let url = format!("https://html.duckduckgo.com/html/?q={}", urlencoding::encode(q));
     let resp = client
         .get(&url)
         .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .timeout(search_timeout())
         .send()
         .await
-        .context("could not reach the search engine (check internet access)")?;
+        .context("could not reach DuckDuckGo")?;
     let status = resp.status();
-    let html = resp.text().await.context("could not read the search results")?;
     if !status.is_success() {
-        bail!("search engine returned HTTP {}", status.as_u16());
+        bail!("DuckDuckGo HTTP {}", status.as_u16());
     }
+    let html = resp.text().await.context("could not read DuckDuckGo results")?;
 
     let tag_re = Regex::new(r#"(?is)<a\b([^>]*)>(.*?)</a>"#)?;
     let attr_re = Regex::new(r#"(?i)([a-z0-9_-]+)\s*=\s*"([^"]*)""#)?;
@@ -458,11 +606,10 @@ async fn web_search(query: &str, max: usize) -> Result<Value> {
         let mut href = String::new();
         for a in attr_re.captures_iter(attrs) {
             let k = a[1].to_ascii_lowercase();
-            let v = a[2].to_string();
             if k == "class" {
-                class = v;
+                class = a[2].to_string();
             } else if k == "href" {
-                href = v;
+                href = a[2].to_string();
             }
         }
         if !class.split_whitespace().any(|c| c == "result__a") || href.is_empty() {
@@ -472,17 +619,11 @@ async fn web_search(query: &str, max: usize) -> Result<Value> {
         if title.is_empty() {
             continue;
         }
-        results.push(json!({
-            "title": title,
-            "url": decode_redirect(&href),
-            "snippet": Value::Null,
-        }));
+        results.push(json!({ "title": title, "url": decode_redirect(&href), "snippet": Value::Null }));
         if results.len() >= max {
             break;
         }
     }
-
-    // Snippets appear in a separate set of anchors after the titles.
     let snippet_re = Regex::new(r#"(?is)class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>"#)?;
     for (i, caps) in snippet_re.captures_iter(&html).enumerate() {
         if i >= results.len() {
@@ -493,15 +634,18 @@ async fn web_search(query: &str, max: usize) -> Result<Value> {
             results[i]["snippet"] = Value::String(text);
         }
     }
-
     if results.is_empty() {
-        // Fallback: DuckDuckGo Lite.
         let lite_url = format!("https://lite.duckduckgo.com/lite/?q={}", urlencoding::encode(q));
-        if let Ok(r) = client.get(&lite_url).header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9").send().await {
+        if let Ok(r) = client
+            .get(&lite_url)
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .timeout(search_timeout())
+            .send()
+            .await
+        {
             if r.status().is_success() {
                 if let Ok(lite) = r.text().await {
-                    let link_re = Regex::new(r#"(?is)<a\b([^>]*)>(.*?)</a>"#)?;
-                    for caps in link_re.captures_iter(&lite) {
+                    for caps in tag_re.captures_iter(&lite) {
                         let attrs = &caps[1];
                         let inner = &caps[2];
                         if !attrs.to_ascii_lowercase().contains("result-link") {
@@ -536,15 +680,125 @@ async fn web_search(query: &str, max: usize) -> Result<Value> {
             }
         }
     }
+    Ok(results)
+}
+
+// -- provider: self-hosted SearXNG JSON API (optional) ---------------------
+
+fn parse_searx(body: &Value, max: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(arr) = body.get("results").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for r in arr {
+        let title = r.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if title.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let snippet = r
+            .get("content")
+            .or_else(|| r.get("snippet"))
+            .and_then(|v| v.as_str())
+            .map(|s| snippet_field(s, 360))
+            .unwrap_or(Value::Null);
+        out.push(json!({ "title": truncate_chars(title, 220).0, "url": url, "snippet": snippet }));
+        if out.len() >= max {
+            break;
+        }
+    }
+    out
+}
+
+async fn searx_search(client: &reqwest::Client, base: &str, q: &str, max: usize) -> Result<Vec<Value>> {
+    let url = format!("{}/search", base.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .query(&[("q", q), ("format", "json")])
+        .timeout(search_timeout())
+        .send()
+        .await
+        .context("SearXNG request failed")?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("SearXNG HTTP {}", status.as_u16());
+    }
+    let body: Value = resp.json().await.context("SearXNG returned invalid JSON")?;
+    Ok(parse_searx(&body, max))
+}
+
+async fn web_search(query: &str, max: usize) -> Result<Value> {
+    let q = query.trim();
+    if q.is_empty() {
+        bail!("query is required");
+    }
+    let max = max.clamp(1, MAX_SEARCH_RESULTS);
+    let client = http_client()?;
+    let mut attempts: Vec<String> = Vec::new();
+
+    // 1) TinyFish TinySearch when an API key is configured (fast structured API).
+    if let Ok(key) = std::env::var("TINYFISH_API_KEY") {
+        let key = key.trim().to_string();
+        if !key.is_empty() {
+            match tinyfish_search(&client, q, max, &key).await {
+                Ok(results) if !results.is_empty() => {
+                    return Ok(json!({ "query": q, "provider": "tinyfish", "results": results }));
+                }
+                Ok(_) => attempts.push("tinyfish: no results".to_string()),
+                Err(e) => attempts.push(format!("tinyfish: {e}")),
+            }
+        }
+    }
+
+    // 2) Race Bing RSS + DuckDuckGo HTML in parallel; Bing preferred when both answer.
+    let (bing, ddg) = tokio::join!(bing_rss_search(&client, q, max), ddg_search(&client, q, max));
+    let mut provider: Option<&str> = None;
+    let mut results: Vec<Value> = Vec::new();
+    match bing {
+        Ok(r) if !r.is_empty() => {
+            provider = Some("bing");
+            results = r;
+        }
+        Ok(_) => attempts.push("bing: no results".to_string()),
+        Err(e) => attempts.push(format!("bing: {e}")),
+    }
+    if provider.is_none() {
+        match ddg {
+            Ok(r) if !r.is_empty() => {
+                provider = Some("duckduckgo");
+                results = r;
+            }
+            Ok(_) => attempts.push("duckduckgo: no results".to_string()),
+            Err(e) => attempts.push(format!("duckduckgo: {e}")),
+        }
+    }
+
+    // 3) Optional self-hosted SearXNG instance (MEOWAI_SEARX_URL=https://searx.example).
+    if provider.is_none() {
+        if let Ok(base) = std::env::var("MEOWAI_SEARX_URL") {
+            let base = base.trim().to_string();
+            if !base.is_empty() {
+                match searx_search(&client, &base, q, max).await {
+                    Ok(r) if !r.is_empty() => {
+                        provider = Some("searxng");
+                        results = r;
+                    }
+                    Ok(_) => attempts.push("searxng: no results".to_string()),
+                    Err(e) => attempts.push(format!("searxng: {e}")),
+                }
+            }
+        }
+    }
 
     if results.is_empty() {
         return Ok(json!({
             "query": q,
+            "provider": Value::Null,
             "results": [],
-            "note": "The search engine returned no parseable results (it may be rate limiting). Try a shorter query or fetch a known URL with web_fetch."
+            "note": format!("No search provider returned results ({}). Try a shorter query or fetch a known URL with web_fetch.", attempts.join("; "))
         }));
     }
-    Ok(json!({ "query": q, "results": results }))
+    Ok(json!({ "query": q, "provider": provider, "results": results }))
 }
 
 // ---- web_fetch ----------------------------------------------------------
@@ -552,9 +806,16 @@ async fn web_search(query: &str, max: usize) -> Result<Value> {
 async fn web_fetch(url: &str) -> Result<Value> {
     let url = normalize_url(url)?;
     let client = http_client()?;
+    let timeout_secs = std::env::var("MEOWAI_FETCH_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(15)
+        .clamp(4, 40);
     let resp = client
         .get(&url)
         .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
+        .timeout(Duration::from_secs(timeout_secs))
         .send()
         .await
         .with_context(|| format!("could not reach {url}"))?;
@@ -566,7 +827,21 @@ async fn web_fetch(url: &str) -> Result<Value> {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let raw = resp.text().await.with_context(|| format!("could not read {url}"))?;
+    // Stream only the first 2 MB: big homepages no longer stall the fetch.
+    const MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut bytes_truncated = false;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("could not read {url}"))?;
+        buf.extend_from_slice(&chunk);
+        if buf.len() >= MAX_FETCH_BYTES {
+            buf.truncate(MAX_FETCH_BYTES);
+            bytes_truncated = true;
+            break;
+        }
+    }
+    let raw = String::from_utf8_lossy(&buf).into_owned();
     let lower = ctype.to_ascii_lowercase();
     let (text, truncated) = if lower.contains("html") || raw.trim_start().starts_with('<') {
         truncate_chars(&strip_tags(&raw), MAX_FETCH_CHARS)
@@ -578,7 +853,7 @@ async fn web_fetch(url: &str) -> Result<Value> {
         "status": status,
         "contentType": ctype,
         "text": text,
-        "truncated": truncated,
+        "truncated": truncated || bytes_truncated,
     }))
 }
 
@@ -1178,4 +1453,67 @@ async fn execute_mcp_tool(db: &Db, fname: &str, args: Value) -> Result<Value> {
     )
     .await?;
     Ok(replies.into_iter().next().unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn bing_rss_parses_titles_links_and_snippets() {
+        let xml = r#"<?xml version="1.0"?><rss><channel>
+            <item><title>First &amp; Best</title><link>https://example.com/a?x=1&amp;y=2</link>
+            <description><![CDATA[<b>Hello</b> &amp; welcome to the <a href="x">page</a>]]></description>
+            <pubDate>Mon, 22 Dec 2026 10:00:00 GMT</pubDate></item>
+            <item><title>Second</title><link>https://example.com/b</link><description>Plain snippet</description></item>
+            <item><title>Bad link</title><link>/relative</link><description>x</description></item>
+        </channel></rss>"#;
+        let r = parse_bing_rss(xml, 10);
+        assert_eq!(r.len(), 2, "relative links should be skipped");
+        assert_eq!(r[0]["title"], "First & Best");
+        assert_eq!(r[0]["url"], "https://example.com/a?x=1&y=2");
+        assert_eq!(r[0]["snippet"], "Hello & welcome to the page");
+        assert_eq!(r[0]["date"], "Mon, 22 Dec 2026 10:00:00 GMT");
+        assert_eq!(r[1]["title"], "Second");
+        assert_eq!(r[1]["snippet"], "Plain snippet");
+        assert_eq!(parse_bing_rss(xml, 1).len(), 1, "max respected");
+    }
+
+    #[test]
+    fn tinyfish_json_parses_structured_results() {
+        let body: Value = serde_json::from_str(r#"{
+            "query": "web automation", "total_results": 3, "page": 0,
+            "results": [
+                {"position":1,"site_name":"tinyfish.ai","title":"TinyFish","snippet":"Automate any website","url":"https://tinyfish.ai","publisher":"TinyFish","date":"2026-12-20"},
+                {"position":2,"title":"","snippet":"no title","url":"https://skip.me"},
+                {"position":3,"title":"Second","snippet":"ok","url":"https://example.org/x"}
+            ]}"#).unwrap();
+        let r = parse_tinyfish(&body, 10);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0]["title"], "TinyFish");
+        assert_eq!(r[0]["snippet"], "Automate any website");
+        assert_eq!(r[0]["source"], "TinyFish");
+        assert_eq!(r[0]["date"], "2026-12-20");
+        assert_eq!(r[1]["url"], "https://example.org/x");
+        assert_eq!(parse_tinyfish(&body, 1).len(), 1);
+    }
+
+    #[test]
+    fn searx_json_parses_results() {
+        let body: Value = serde_json::from_str(r#"{"results":[
+            {"title":"Searx hit","url":"https://searx.example/hit","content":"Snippet text"},
+            {"title":"Bad","url":"ftp://no","content":"x"}
+        ]}"#).unwrap();
+        let r = parse_searx(&body, 5);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["title"], "Searx hit");
+        assert_eq!(r[0]["snippet"], "Snippet text");
+    }
+
+    #[test]
+    fn clean_text_strips_tags_cdata_and_entities() {
+        assert_eq!(clean_text("<![CDATA[Hello <b>world</b> &amp; friends]]>", 100), "Hello world & friends");
+        let long = "a".repeat(50);
+        assert_eq!(clean_text(&long, 10).chars().count(), 10);
+    }
 }

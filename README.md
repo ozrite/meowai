@@ -38,7 +38,7 @@ MeowAI is a complete local inference studio — think *LM Studio / Unsloth Studi
 
 Created and maintained by **[Asad Rashid (@ozrite)](https://github.com/ozrite)** · MIT licensed · no telemetry · no paywall.
 
-> **Status: v0.10.0.** Context Streaming Engine 2.0 — index-backed graph recall (0.75 ms warm queries, −41% prompt tokens at the same 7/7 accuracy on a 4,000-message bench), incremental graph updates, 1M-token conversations paged through disk inside any model window, 32K+ auto context on 16 GB machines, vision (images / video frames / `mmproj`), PDF & DOCX attachments, read-aloud TTS + dictation, orphan-proof engine lifecycle, lossless speculative decoding (MTP/DFlash + n-gram), Stream Engine on autopilot, machine-aware Hub search, an OpenAI-compatible API gateway, agent tools, MCP, the web UI and the packaged desktop app — tested end-to-end on macOS (Apple Silicon, 16 GB M3). Benchmarks & method: [`docs/context-engine.md`](docs/context-engine.md). See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
+> **Status: v0.11.0.** Never-stuck agent: multi-provider web search (Bing RSS primary with DuckDuckGo / SearXNG failover, optional TinyFish API), streaming page fetch, and a hardened 5-round agent loop that always finishes with a final answer. Also: Context Streaming Engine 2.0 (index-backed graph recall, 0.75 ms warm queries, −41% prompt tokens at 7/7 accuracy, 1M-token conversations paged through disk), 32K+ auto context on 16 GB machines, vision (images / video frames / `mmproj`), PDF & DOCX attachments, read-aloud TTS + dictation, orphan-proof engine lifecycle, lossless speculative decoding (MTP/DFlash + n-gram), Stream Engine on autopilot, machine-aware Hub search, OpenAI-compatible API gateway, MCP, web UI and packaged desktop app — tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/context-engine.md`](docs/context-engine.md).
 
 ---
 
@@ -248,7 +248,7 @@ curl http://127.0.0.1:18787/v1/chat/completions \
 ```
 
 ### Environment
-`MEOWAI_HOME` · `MEOWAI_BIND` (default `127.0.0.1:18787`) · `MEOWAI_LLAMA_SERVER` · `MEOWAI_HF_ENDPOINT` · `HF_TOKEN` · `MEOWAI_IDLE_UNLOAD_SECS` (900) · `MEOWAI_RESERVE_RAM_MIB` (2048) · `MEOWAI_STARTUP_TIMEOUT_SECS` (180) · `MEOWAI_LOCAL_BOOTSTRAP` (1) · `MEOWAI_WEB_DIR` · `MEOWAI_STREAM` / `MEOWAI_STREAM_MIB` / `MEOWAI_STREAM_CTX` — see [`.env.example`](.env.example).
+`MEOWAI_HOME` · `MEOWAI_BIND` (default `127.0.0.1:18787`) · `MEOWAI_LLAMA_SERVER` · `MEOWAI_HF_ENDPOINT` · `HF_TOKEN` · `MEOWAI_IDLE_UNLOAD_SECS` (900) · `MEOWAI_RESERVE_RAM_MIB` (2048) · `MEOWAI_STARTUP_TIMEOUT_SECS` (180) · `MEOWAI_LOCAL_BOOTSTRAP` (1) · `MEOWAI_WEB_DIR` · `MEOWAI_STREAM` / `MEOWAI_STREAM_MIB` / `MEOWAI_STREAM_CTX` · `TINYFISH_API_KEY` · `MEOWAI_SEARX_URL` · `MEOWAI_SEARCH_TIMEOUT_SECS` (8) · `MEOWAI_FETCH_TIMEOUT_SECS` (15) — see [`.env.example`](.env.example).
 
 ---
 
@@ -323,7 +323,7 @@ More: [`CHANGELOG.md`](CHANGELOG.md) · [`docs/architecture.md`](docs/architectu
 | GGUF parsing | Custom, dependency-free reader in `gguf.rs` | Fit estimates before the whole model exists locally |
 | Inference runtime | **llama.cpp** (`llama-server`, pinned build `b13515`, MIT) with Metal / CUDA / Vulkan / CPU backends | Proven GGUF kernel coverage across GPUs and OSes |
 | Streaming strategy | **MeowAI Stream Engine** (`stream.rs` → llama.cpp flags) | Hot MoE expert cache, direct-I/O cold experts, lazy Engram mmap |
-| Agent tools & MCP | Built-in **Rust** tools (DuckDuckGo search/fetch, headless Chromium via local Chrome in `--headless=new` mode, file ops, shell) + **JSON-RPC 2.0** stdio MCP client | Local-first agentic workflows with no extra services required — see [`docs/agent-tools.md`](docs/agent-tools.md) |
+| Agent tools & MCP | Built-in **Rust** tools (multi-provider web search (Bing RSS + DDG/SearXNG failover, optional TinyFish), streaming fetch, headless Chromium via local Chrome in `--headless=new` mode, file ops, shell) + **JSON-RPC 2.0** stdio MCP client | Local-first agentic workflows with no extra services required — see [`docs/agent-tools.md`](docs/agent-tools.md) |
 | Web UI | **React 19**, **Vite 7**, **TypeScript 5.9** (strict), hand-written CSS design tokens, inline SVG icons | Instant bundle, no CSS framework bloat, six themes × light/dark |
 | Desktop app | **Tauri v2** + Rust shell | Small bundle with native window; bundles daemon + web + runtime |
 | Landing page | Static **HTML/CSS/JS** in `site/`, deployed by **GitHub Pages** via Actions | Loads fast, zero build step, easy to fork |

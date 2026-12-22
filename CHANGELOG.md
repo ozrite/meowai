@@ -2,6 +2,21 @@
 
 All notable changes to MeowAI are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] — 2026-12-22
+
+The "always searches, always answers" release: fast multi-provider web tools + a hardened agent loop.
+
+### Added
+- **Multi-provider `web_search`** — Bing News RSS is the primary provider (no key, ~0.6 s, clean XML) raced in parallel against DuckDuckGo HTML/lite and an optional SearXNG instance (`MEOWAI_SEARX_URL`). Setting `TINYFISH_API_KEY` switches to the TinyFish TinySearch API (free Hobby tier). Results carry `provider`; per-request timeout `MEOWAI_SEARCH_TIMEOUT_SECS` (default 8). Fixes the DuckDuckGo 202-challenge failure that returned zero results and made models loop.
+- **Streaming `web_fetch`** — response bodies stream with a 2 MB cap (oversized pages stop early), `MEOWAI_FETCH_TIMEOUT_SECS` default 15.
+- **Hardened agent loop in Chat** — up to 5 tool rounds, max 4 calls per round, duplicate `(tool, arguments)` calls skipped with a reuse note, calls beyond the per-round budget answered with a budget note, and a forced no-tools wrap-up round so the model always turns gathered results into a final answer. `AGENT_SYSTEM` gained efficiency rules (no duplicate calls, batch parallel searches, stop when answered).
+
+### Verified
+- 40 Rust tests pass (4 new search-provider tests); strict TS + Vite build pass.
+- API: `web_search` → provider `bing`, 5 clean results in 1.53 s (was: DDG 202 → 0 results); `web_fetch` 0.52 s.
+- Browser, 4B Qwen3.5 heretic, Agent tools On: 1 `web_search` (1.2 s) → 2-bullet tech-news answer with sources, 116 out at 29.6 tok/s.
+- Browser, **Qwen4-35B-A3B IQ2_XXS** (the original failing prompt "What is the latest world news today?"): 3 tool steps (`web_search` 1.7 s, `web_search` 1.2 s, `web_fetch` BBC world 0.5 s) → 3 world-news bullets with source names, 229 out at 22.7 tok/s, no loop error.
+
 ## [0.10.0] — 2026-12-22
 
 The "leaner, faster context" release: Context Streaming Engine 2.0.
