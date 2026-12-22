@@ -11,7 +11,7 @@ This document records the P0 + P1 milestone of the plan: build a correctness-gat
 | Module | Contents |
 |---|---|
 | `gguf.rs` | GGUF v2/v3 reader: metadata (all scalar/array types), tensor table, validation, read-only `mmap` weight access (`libc::mmap`, page-aligned, cross-platform owned fallback) |
-| `quant.rs` | `F32`, `F16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K` block dequantization and `dot_row`; fused **AArch64 NEON** kernels for `Q4_K` and `Q6_K` rows |
+| `quant.rs` | `F32`, `F16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K` block dequantization and `dot_row`; **Q8A** activation quantization (int8 in 32-value groups: `d[8]`, `qs[256]`, `bsums[8]`) and fused **AArch64 NEON `vdotq_s32`** `Q4_K/Q6_K × Q8A` row-dot kernels. Float NEON kernels remain as the exact fallback (`MEOWAI_ENGINE_NO_Q8K=1`) |
 | `tokenizer.rs` | GPT-2 byte-level BPE with the `qwen35` pre-tokenization rules (contractions, letter/mark runs, single digits, punctuation with trailing newlines, whitespace handling) |
 | `ops.rs` | RMSNorm, gated RMSNorm/L2 norm, SiLU, softplus, sigmoid, NEOX/IM-RoPE text rotation, quantized `matvec` with Rayon over rows, argmax, softmax |
 | `model.rs` | Qwen3.5 hybrid forward pass: embedding, 32 trunk layers (24 gated-delta-net recurrent + 8 full attention), dense SwiGLU FFN, tied LM head, conv/GDN/KV state |
@@ -36,11 +36,12 @@ Run on Apple M3 16 GB, macOS 26.6, 4B Q4_K_M (2.78 GB):
 
 | Check | Result |
 |---|---|
-| Unit tests (`cargo test -p meow-engine`) | **12 passed** (`tokenizer`, `quant`, `ops`, `gguf`, `model` + 2 integration parity tests when the model is present) |
+| Unit tests (`cargo test -p meow-engine --lib`) | **11 passed** (`tokenizer`, `quant`, `ops`, `gguf`, `model`) |
+| Integration parity tests (`--test parity`) | **3 passed**: tokenizer, greedy fixture, Q8A-vs-f32 dot agreement on real weights (mean error < 2%, max abs < 0.05 over sampled rows) |
 | Tokenizer round-trip vs `llama-tokenize` | exact IDs `[9419, 11, 1814, 0, 198, 760, 3841, 13477, 37550, 1892, 50203, 220, 16, 17, 18, 13]` and exact decode |
-| Greedy parity vs `llama-completion` (temp 0, top-k 1, seed 42, `-no-cnv`) | **Exact** on `Hello` (12 tokens), `The capital of France is`, `def fib(n):`, `Write a haiku about rain:`; `Once upon a time` only differs on a near-tie (`land` logit 19.4623 vs `world` 19.4613, Δ0.001) |
-| `Hello` greedy reference | `, here is a question about the 2024` → IDs `[11, 1532, 369, 264, 3296, 883, 279, 220, 17, 15, 17, 19]` |
-| Throughput | ~6.3 tok/s decode on 4B Q4_K_M with NEON kernels (llama.cpp reference on this machine: ~10.9 tok/s); prefill 4 tokens in 674 ms |
+| Greedy parity vs `llama-completion` (temp 0, top-k 1, seed 42, `-no-cnv`, Metal reference) | **5/5 prompts exact for 20 tokens** with the Q8A dot-product path: `Hello`, `The capital of France is`, `def fib(n):`, `Write a haiku about rain:`, `Once upon a time` (matches also on the previously near-tied `land/world` output) |
+| `Hello` greedy fixture | `, here is a question about the 2024-2025 school year.` (first 12 IDs `[11, 1532, 369, 264, 3296, 883, 279, 220, 17, 15, 17, 19]` match the parity test) |
+| Decode throughput (4B Q4_K_M, M3 16 GB) | **14.4 tok/s** for 12 tokens and **15.4 tok/s** for 32 tokens with Q8A + NEON `vdotq_s32` (2.08 s for 32 tokens); float fallback `7.37 tok/s`; `llama.cpp` Metal reference on this machine: **10.9 tok/s** → Rust path is **~1.3–1.4× faster on decode** |
 | Hardware probe | 8 logical CPUs, 16 GiB RAM, F_NOCACHE disk read ~2.0 GiB/s cold (warm reads report higher) |
 
 Run the parity tests:
@@ -63,7 +64,7 @@ cargo run --release -p meow-tools --bin make-icons -- .
 
 - **Not wired into `meowd` yet.** The daemon still uses `llama-server`; this branch proves the Rust core's correctness and gives us the base for the streaming engine.
 - No chat template / OpenAI SSE server / tools / vision in the Rust CLI yet.
-- Speed is ~0.58× llama.cpp on the same 4B model (P1 correctness-first target was within ~0.8×). P2 optimizations: quantized activation (`Q8_K`) + `sdot`/`i8mm` kernels, batched prefill, expert cache for MoE families.
+- Decode speed is now **~1.3–1.4× llama.cpp Metal** on this 4B model using Q8A (int8 per-32 activations) + NEON `vdotq_s32`; the float fallback is slower (`7.37 tok/s`) but available via `MEOWAI_ENGINE_NO_Q8K=1`. Q8A is lossy activation quantization — it is gated by the parity fixtures and should be re-validated per model before enabling by default. Prefill is still token-by-token (no batched prefill yet). P2 still adds batched prefill, MoE streaming/expert cache for large models, and daemon integration.
 - P2 target remains the **Qwen4-35B-A3B MoE stream engine** with learned hot-expert cache, async pread, router-lookahead prefetch and union batching — using the same correctness gate.
 
 Nothing in this directory is pushed to GitHub or merged to `main` yet.

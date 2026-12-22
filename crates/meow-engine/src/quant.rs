@@ -297,9 +297,95 @@ pub fn dot_row(ty: GgmlType, bytes: &[u8], x: &[f32]) -> Result<f32> {
     }
 }
 
+/// A row of activations quantized to int8 in 32-value groups: `qs` holds
+/// signed 8-bit values for the 256-element super-block, with one f32 scale
+/// `d[g]` and one int16 sum `bsums[g]` per 32-value group. Smaller groups than
+/// the 256-wide Q8_K scale keep quantization error low enough to preserve
+/// greedy parity on near-ties while still using the ARM dot-product kernels.
+#[derive(Clone)]
+pub struct Q8A {
+    pub d: [f32; 8],
+    pub qs: [i8; 256],
+    pub bsums: [i16; 8],
+}
+
+/// Quantize a row of f32 activations into 256-value super-blocks of 32-value
+/// int8 groups (`scale = max_abs / 127`, round to nearest, clamp ±127).
+pub fn quantize_q8a_row(x: &[f32]) -> Vec<Q8A> {
+    let nb = x.len() / 256;
+    let mut out = Vec::with_capacity(nb);
+    for b in 0..nb {
+        let mut blk = Q8A {
+            d: [0.0; 8],
+            qs: [0i8; 256],
+            bsums: [0i16; 8],
+        };
+        for g in 0..8 {
+            let src = &x[b * 256 + g * 32..b * 256 + (g + 1) * 32];
+            let mut amax = 0.0f32;
+            for &v in src {
+                amax = amax.max(v.abs());
+            }
+            if amax == 0.0 {
+                continue;
+            }
+            let scale = amax / 127.0f32;
+            let mut sum = 0i32;
+            for (i, &v) in src.iter().enumerate() {
+                let q = (v / scale).round().clamp(-127.0, 127.0) as i32;
+                blk.qs[g * 32 + i] = q as i8;
+                sum += q;
+            }
+            blk.d[g] = scale;
+            blk.bsums[g] = sum as i16;
+        }
+        out.push(blk);
+    }
+    out
+}
+
+/// Whether this build/CPU has the fused int8 activation path (AArch64 dotprod).
+pub fn q8k_supported() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+            && std::arch::is_aarch64_feature_detected!("dotprod")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// Runtime toggle for the int8 activation kernels (default on when the CPU
+/// supports dot-product; set `MEOWAI_ENGINE_NO_Q8K=1` for the float fallback).
+pub fn q8k_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MEOWAI_ENGINE_NO_Q8K").is_none())
+}
+
+/// Dot a Q4_K/Q6_K row against pre-quantized Q8A activations.
+pub fn dot_row_q8a(ty: GgmlType, bytes: &[u8], xq: &[Q8A]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if q8k_supported() {
+            return unsafe {
+                match ty {
+                    GgmlType::Q4_K => neon::dot_q4_k_q8a_row(bytes, xq),
+                    GgmlType::Q6_K => neon::dot_q6_k_q8a_row(bytes, xq),
+                    _ => 0.0,
+                }
+            };
+        }
+    }
+    let _ = (ty, bytes, xq);
+    0.0
+}
+
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::{f16_to_f32, get_scale_min_k4};
+    use super::{f16_to_f32, get_scale_min_k4, Q8A};
     use std::arch::aarch64::*;
 
     #[inline(always)]
@@ -440,6 +526,129 @@ mod neon {
         }
         total
     }
+
+    #[inline(always)]
+    unsafe fn dot_32_i8(q: *const u8, x: *const i8, high: bool) -> i32 {
+        let mask = vdupq_n_u8(0x0f);
+        let mut acc = vdupq_n_s32(0);
+        for h in 0..2 {
+            let raw = vld1q_u8(q.add(h * 16));
+            let nib = if high {
+                vshrq_n_u8::<4>(raw)
+            } else {
+                vandq_u8(raw, mask)
+            };
+            let xv = vld1q_s8(x.add(h * 16));
+            acc = vdotq_s32(acc, vreinterpretq_s8_u8(nib), xv);
+        }
+        vaddvq_s32(acc)
+    }
+
+    /// Fused Q4_K × Q8A (per-32 int8 groups) row dot using vdotq_s32.
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_q4_k_q8a_row(bytes: &[u8], xq: &[Q8A]) -> f32 {
+        let nb = xq.len();
+        let mut total = 0.0f32;
+        for b in 0..nb {
+            let blk = bytes.as_ptr().add(b * 144);
+            let d = f16_to_f32(u16::from_le_bytes([*blk, *blk.add(1)]));
+            let dmin = f16_to_f32(u16::from_le_bytes([*blk.add(2), *blk.add(3)]));
+            let scales = std::slice::from_raw_parts(blk.add(4), 12);
+            let qs = blk.add(16);
+            let xb = &xq[b];
+            let xp = xb.qs.as_ptr();
+            let mut acc = 0.0f32;
+            for g in 0..4usize {
+                let (sc1, m1) = get_scale_min_k4(g * 2, scales);
+                let (sc2, m2) = get_scale_min_k4(g * 2 + 1, scales);
+                let qp = qs.add(g * 32);
+                let dot1 = dot_32_i8(qp, xp.add(g * 64), false);
+                let dot2 = dot_32_i8(qp, xp.add(g * 64 + 32), true);
+                let x1 = xb.d[g * 2];
+                let x2 = xb.d[g * 2 + 1];
+                acc +=
+                    (d * sc1 as f32 * dot1 as f32 - dmin * m1 as f32 * xb.bsums[g * 2] as f32) * x1;
+                acc += (d * sc2 as f32 * dot2 as f32
+                    - dmin * m2 as f32 * xb.bsums[g * 2 + 1] as f32)
+                    * x2;
+            }
+            total += acc;
+        }
+        total
+    }
+
+    /// Fused Q6_K × Q8A (per-32 int8 groups) row dot using vdotq_s32.
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_q6_k_q8a_row(bytes: &[u8], xq: &[Q8A]) -> f32 {
+        let nb = xq.len();
+        let mut total = 0.0f32;
+        let m0f = vdupq_n_u8(0x0f);
+        let m3 = vdupq_n_u8(0x03);
+        let sub32 = vdupq_n_u8(32);
+        for b in 0..nb {
+            let blk = bytes.as_ptr().add(b * 210);
+            let y = &xq[b];
+            let d = f16_to_f32(u16::from_le_bytes([*blk.add(208), *blk.add(209)]));
+            let ql = blk;
+            let qh = blk.add(128);
+            let sc = blk.add(192);
+            let xp = y.qs.as_ptr();
+            let mut acc = 0.0f32;
+            for half in 0..2usize {
+                let qlb = ql.add(half * 64);
+                let qhb = qh.add(half * 32);
+                let scb = sc.add(half * 8);
+                let xbase = half * 128;
+                for chunk in 0..2usize {
+                    let l = chunk * 16;
+                    let qa = vld1q_u8(qlb.add(l));
+                    let qb = vld1q_u8(qlb.add(l + 32));
+                    let h = vld1q_u8(qhb.add(l));
+                    let q1 = vreinterpretq_s8_u8(vsubq_u8(
+                        vorrq_u8(vandq_u8(qa, m0f), vshlq_n_u8::<4>(vandq_u8(h, m3))),
+                        sub32,
+                    ));
+                    let q2 = vreinterpretq_s8_u8(vsubq_u8(
+                        vorrq_u8(
+                            vandq_u8(qb, m0f),
+                            vshlq_n_u8::<4>(vandq_u8(vshrq_n_u8::<2>(h), m3)),
+                        ),
+                        sub32,
+                    ));
+                    let q3 = vreinterpretq_s8_u8(vsubq_u8(
+                        vorrq_u8(
+                            vshrq_n_u8::<4>(qa),
+                            vshlq_n_u8::<4>(vandq_u8(vshrq_n_u8::<4>(h), m3)),
+                        ),
+                        sub32,
+                    ));
+                    let q4 = vreinterpretq_s8_u8(vsubq_u8(
+                        vorrq_u8(
+                            vshrq_n_u8::<4>(qb),
+                            vshlq_n_u8::<4>(vandq_u8(vshrq_n_u8::<6>(h), m3)),
+                        ),
+                        sub32,
+                    ));
+                    let p1 = xbase + l;
+                    let p2 = p1 + 32;
+                    let p3 = p1 + 64;
+                    let p4 = p1 + 96;
+                    let d1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), q1, vld1q_s8(xp.add(p1)))) as f32;
+                    let d2 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), q2, vld1q_s8(xp.add(p2)))) as f32;
+                    let d3 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), q3, vld1q_s8(xp.add(p3)))) as f32;
+                    let d4 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), q4, vld1q_s8(xp.add(p4)))) as f32;
+                    let s = |k: usize| *scb.add(k) as i8 as f32;
+                    let dx = |p: usize| y.d[p / 32];
+                    acc += s(chunk) * d1 * dx(p1)
+                        + s(chunk + 2) * d2 * dx(p2)
+                        + s(chunk + 4) * d3 * dx(p3)
+                        + s(chunk + 6) * d4 * dx(p4);
+                }
+            }
+            total += d * acc;
+        }
+        total
+    }
 }
 
 #[cfg(test)]
@@ -508,5 +717,37 @@ mod tests {
             .collect();
         let d2 = dot_row(GgmlType::F16, &f16, &[2.0, 1.0, 1.0, -1.0]).unwrap();
         assert!((d2 - (-3.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn q8a_quantization_roundtrip_and_dots() {
+        // Constant vector: amax=1 -> scale=1/127, qs=127, per-32 sum=127*16.
+        let x = vec![1.0f32; 256];
+        let q = quantize_q8a_row(&x);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].qs[0], 127);
+        for g in 0..8 {
+            assert_eq!(q[0].d[g], 1.0 / 127.0);
+            assert_eq!(q[0].bsums[g], 127 * 32);
+        }
+        // Check against the float path on a deterministic Q4_K-like block.
+        let mut b = [0u8; 144];
+        b[0..2].copy_from_slice(&0x3c00u16.to_le_bytes());
+        b[2..4].copy_from_slice(&0x3800u16.to_le_bytes());
+        b[4] = 1;
+        b[5] = 2;
+        b[8] = 1;
+        b[9] = 1;
+        for i in 16..144 {
+            b[i] = ((i * 37) ^ (i * 11)) as u8;
+        }
+        let fdot = dot_row(GgmlType::Q4_K, &b, &x).unwrap();
+        if q8k_supported() {
+            let qdot = dot_row_q8a(GgmlType::Q4_K, &b, &q);
+            assert!(
+                (qdot - fdot).abs() <= fdot.abs() * 0.03 + 0.01,
+                "qdot={qdot} fdot={fdot}"
+            );
+        }
     }
 }

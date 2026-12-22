@@ -67,3 +67,63 @@ fn qwen35_greedy_matches_llama_completion() {
     let text = model.tokenizer.decode(&generated);
     assert_eq!(text, ", here is a question about the 2024");
 }
+
+#[test]
+fn q8k_dot_agrees_with_f32_dot_on_real_weights() {
+    use meow_engine::gguf::WeightData;
+    use meow_engine::quant::{dot_row, dot_row_q8a, q8k_supported, quantize_q8a_row, GgmlType};
+    if !q8k_supported() {
+        return;
+    }
+    let Some(path) = model_path() else { return };
+    let g = GgufFile::open(std::path::Path::new(&path)).unwrap();
+    let wd = WeightData::open(std::path::Path::new(&path), g.data_offset).unwrap();
+    for name in [
+        "blk.0.ffn_gate.weight",
+        "blk.3.attn_k.weight",
+        "token_embd.weight",
+        "blk.0.attn_qkv.weight",
+    ] {
+        let t = g.tensor(name).unwrap();
+        let cols = t.cols() as usize;
+        let mut x = vec![0.0f32; cols];
+        let mut s = 12345u32;
+        for v in x.iter_mut() {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v = ((s >> 8) as f32 / 16777216.0 - 0.5) * 2.0;
+        }
+        let q = quantize_q8a_row(&x);
+        let rb = t.ty.row_bytes(cols).unwrap();
+        let rows = t.rows() as usize;
+        // Single row dot products can be tiny due to cancellation; check mean
+        // relative error over several rows so quantization noise is meaningful.
+        let mut sum_abs = 0.0f32;
+        let mut max_abs = 0.0f32;
+        let mut sum_mag = 0.0f32;
+        let mut cnt = 0usize;
+        for r in 0..rows.min(16) {
+            let row = &wd.tensor_bytes(t).unwrap()[r * rb..(r + 1) * rb];
+            let d_ref = dot_row(t.ty, row, &x).unwrap();
+            let d_q8 = dot_row_q8a(t.ty, row, &q);
+            let err = (d_ref - d_q8).abs();
+            eprintln!(
+                "{name}[{r}] ty={:?} f32={d_ref:.5} q8={d_q8:.5} err={err:.5}",
+                t.ty
+            );
+            sum_abs += err;
+            max_abs = max_abs.max(err);
+            sum_mag += d_ref.abs();
+            cnt += 1;
+        }
+        let mean_abs = sum_abs / cnt.max(1) as f32;
+        let mean_mag = sum_mag / cnt.max(1) as f32;
+        // Int8 activation noise averages out across rows; check it is small
+        // relative to the typical dot magnitude and bounded absolutely.
+        let ratio = mean_abs / mean_mag.max(1e-3);
+        assert!(
+            ratio < 0.02 && max_abs < 0.05,
+            "{name}: mean_abs={mean_abs} max_abs={max_abs} ratio={ratio}"
+        );
+    }
+    let _ = GgmlType::Q4_K;
+}

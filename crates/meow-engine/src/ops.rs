@@ -149,13 +149,28 @@ pub fn matvec(wd: &WeightData, t: &TensorInfo, x: &[f32]) -> Result<Vec<f32>> {
     }
     let ty = t.ty;
     let mut out: Vec<f32> = vec![0.0; rows];
-    out.par_iter_mut()
-        .enumerate()
-        .try_for_each(|(r, slot)| -> Result<()> {
+    let use_q8k = crate::quant::q8k_supported()
+        && crate::quant::q8k_enabled()
+        && matches!(
+            ty,
+            crate::quant::GgmlType::Q4_K | crate::quant::GgmlType::Q6_K
+        )
+        && cols % 256 == 0;
+    if use_q8k {
+        let xq = crate::quant::quantize_q8a_row(x);
+        out.par_iter_mut().enumerate().for_each(|(r, slot)| {
             let row = &bytes[r * row_bytes..(r + 1) * row_bytes];
-            *slot = dot_row(ty, row, x)?;
-            Ok(())
-        })?;
+            *slot = crate::quant::dot_row_q8a(ty, row, &xq);
+        });
+    } else {
+        out.par_iter_mut()
+            .enumerate()
+            .try_for_each(|(r, slot)| -> Result<()> {
+                let row = &bytes[r * row_bytes..(r + 1) * row_bytes];
+                *slot = dot_row(ty, row, x)?;
+                Ok(())
+            })?;
+    }
     Ok(out)
 }
 
