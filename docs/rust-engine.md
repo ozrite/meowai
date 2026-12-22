@@ -41,7 +41,7 @@ Run on Apple M3 16 GB, macOS 26.6, 4B Q4_K_M (2.78 GB):
 | Tokenizer round-trip vs `llama-tokenize` | exact IDs `[9419, 11, 1814, 0, 198, 760, 3841, 13477, 37550, 1892, 50203, 220, 16, 17, 18, 13]` and exact decode |
 | Greedy parity vs `llama-completion` (temp 0, top-k 1, seed 42, `-no-cnv`, Metal reference) | **5/5 prompts exact for 20 tokens** with the Q8A dot-product path: `Hello`, `The capital of France is`, `def fib(n):`, `Write a haiku about rain:`, `Once upon a time` (matches also on the previously near-tied `land/world` output) |
 | `Hello` greedy fixture | `, here is a question about the 2024-2025 school year.` (first 12 IDs `[11, 1532, 369, 264, 3296, 883, 279, 220, 17, 15, 17, 19]` match the parity test) |
-| Decode throughput (4B Q4_K_M, M3 16 GB) | **14.4 tok/s** for 12 tokens and **15.4 tok/s** for 32 tokens with Q8A + NEON `vdotq_s32` (2.08 s for 32 tokens); float fallback `7.37 tok/s`; `llama.cpp` Metal reference on this machine: **10.9 tok/s** → Rust path is **~1.3–1.4× faster on decode** |
+| Decode throughput (4B Q4_K_M, M3 16 GB) | Q8A + NEON `vdotq_s32`: **14.4 tok/s** (12 tokens), **15.4 tok/s** (32 tokens), **13.5–13.9 tok/s** across 3×64-token greedy runs; float fallback (`MEOWAI_ENGINE_NO_Q8K=1`) 7.37 tok/s; `llama.cpp` Metal reference on this machine: **10.9 tok/s** → Rust path is **~1.25–1.4× faster on decode** |
 | Hardware probe | 8 logical CPUs, 16 GiB RAM, F_NOCACHE disk read ~2.0 GiB/s cold (warm reads report higher) |
 
 Run the parity tests:
@@ -49,6 +49,8 @@ Run the parity tests:
 ```bash
 cargo test -p meow-engine --test parity
 ```
+
+Profile the hot tensors (env toggle): `MEOWAI_ENGINE_PROFILE=1 cargo run --release -p meow-engine -- generate <model.gguf> --prompt "Hello" --max-tokens 32` prints per-tensor matvec timings to stderr.
 
 CLI examples:
 
@@ -64,7 +66,7 @@ cargo run --release -p meow-tools --bin make-icons -- .
 
 - **Not wired into `meowd` yet.** The daemon still uses `llama-server`; this branch proves the Rust core's correctness and gives us the base for the streaming engine.
 - No chat template / OpenAI SSE server / tools / vision in the Rust CLI yet.
-- Decode speed is now **~1.3–1.4× llama.cpp Metal** on this 4B model using Q8A (int8 per-32 activations) + NEON `vdotq_s32`; the float fallback is slower (`7.37 tok/s`) but available via `MEOWAI_ENGINE_NO_Q8K=1`. Q8A is lossy activation quantization — it is gated by the parity fixtures and should be re-validated per model before enabling by default. Prefill is still token-by-token (no batched prefill yet). P2 still adds batched prefill, MoE streaming/expert cache for large models, and daemon integration.
+- Decode speed is now **~1.25–1.4× llama.cpp Metal** on this 4B model using Q8A (int8 per-32 activations) + NEON `vdotq_s32`; the float fallback is slower (`7.37 tok/s`) but available via `MEOWAI_ENGINE_NO_Q8K=1`. Q8A is lossy activation quantization — it is gated by the parity fixtures and should be re-validated per model before enabling by default. Prefill is still token-by-token (no batched prefill yet). P2 still adds batched prefill, MoE streaming/expert cache for large models, and daemon integration.
 - P2 target remains the **Qwen4-35B-A3B MoE stream engine** with learned hot-expert cache, async pread, router-lookahead prefetch and union batching — using the same correctness gate.
 
 Nothing in this directory is pushed to GitHub or merged to `main` yet.

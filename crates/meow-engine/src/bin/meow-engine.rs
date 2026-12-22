@@ -221,6 +221,7 @@ fn generate(path: &str, args: &[String]) -> Result<()> {
     );
     println!("generated ids: {:?}", generated);
     let out = model.tokenizer.decode(&generated);
+    meow_engine::ops::profile_dump();
     println!("---");
     print!("{out}");
     if !out.ends_with('\n') {

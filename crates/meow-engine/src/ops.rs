@@ -11,6 +11,41 @@ use rayon::prelude::*;
 use crate::gguf::{TensorInfo, WeightData};
 use crate::quant::{dequant_row, dot_row};
 
+static PROFILE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (f64, u64)>>> =
+    std::sync::OnceLock::new();
+static PROFILE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn profile_on() -> bool {
+    *PROFILE_ON.get_or_init(|| std::env::var_os("MEOWAI_ENGINE_PROFILE").is_some())
+}
+
+fn profile_add(name: &str, secs: f64) {
+    let m = PROFILE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut g) = m.lock() {
+        let e = g.entry(name.to_string()).or_insert((0.0, 0));
+        e.0 += secs;
+        e.1 += 1;
+    }
+}
+
+/// Print accumulated per-tensor matvec timings when profiling is enabled.
+pub fn profile_dump() {
+    if !profile_on() {
+        return;
+    }
+    if let Some(m) = PROFILE.get() {
+        if let Ok(g) = m.lock() {
+            let mut rows: Vec<_> = g.iter().collect();
+            rows.sort_by(|a, b| b.1.0.partial_cmp(&a.1.0).unwrap_or(std::cmp::Ordering::Equal));
+            let total: f64 = rows.iter().map(|(_, (secs, _))| *secs).sum();
+            eprintln!("profile: total matvec {:.1} ms", total * 1000.0);
+            for (k, (secs, n)) in rows.into_iter().take(12) {
+                eprintln!("profile: {k} {:.1} ms ({n} calls, {:.1}%)", secs * 1000.0, secs / total * 100.0);
+            }
+        }
+    }
+}
+
 pub const LN_EPS: f32 = 1e-6;
 
 pub fn sigmoid(x: f32) -> f32 {
@@ -148,6 +183,7 @@ pub fn matvec(wd: &WeightData, t: &TensorInfo, x: &[f32]) -> Result<Vec<f32>> {
         );
     }
     let ty = t.ty;
+    let _prof_t0 = if profile_on() { Some(std::time::Instant::now()) } else { None };
     let mut out: Vec<f32> = vec![0.0; rows];
     let use_q8k = crate::quant::q8k_supported()
         && crate::quant::q8k_enabled()
@@ -170,6 +206,9 @@ pub fn matvec(wd: &WeightData, t: &TensorInfo, x: &[f32]) -> Result<Vec<f32>> {
                 *slot = dot_row(ty, row, x)?;
                 Ok(())
             })?;
+    }
+    if let Some(t0) = _prof_t0 {
+        profile_add(&t.name, t0.elapsed().as_secs_f64());
     }
     Ok(out)
 }
