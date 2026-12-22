@@ -29,6 +29,7 @@ Default base: `http://127.0.0.1:18787`. All `/api/*` and `/v1/*` requests need
 | GET | `/api/context/sessions/{id}` | `chat` | full stored chat session → `{session}` |
 | PUT | `/api/context/sessions/{id}` | `chat` | store/replace a chat session `{id?,title,createdAt,updatedAt,messages}` → `{session}` |
 | DELETE | `/api/context/sessions/{id}` | `chat` | delete a stored chat session → `{removed, id}` |
+| POST | `/api/context/graph/{id}` | `chat` | store/replace the chat's memory-graph JSON (≤ 2 MB) → `{stored, id, bytes}` |
 | GET | `/api/voice/voices` | `chat` | → `{tts, voices: [{name, locale, sample}], speakChars: 5000, whisper: {installed, cli, model, hint}}` |
 | POST | `/api/voice/speak` | `chat` | `{text, voice?, rate?}` (text ≤ 5000 chars) → `audio/wav` PCM 16-bit mono 22.05 kHz (local macOS `say`; browser speechSynthesis fallback in UI) |
 | POST | `/api/voice/transcribe` | `chat` | `{audio: base64, language?}` → `{text}` — local `afconvert` + `whisper-cli`; 400 with install hint if whisper is not installed |

@@ -38,7 +38,7 @@ MeowAI is a complete local inference studio — think *LM Studio / Unsloth Studi
 
 Created and maintained by **[Asad Rashid (@ozrite)](https://github.com/ozrite)** · MIT licensed · no telemetry · no paywall.
 
-> **Status: v0.8.0.** The Context Streaming Engine — chat memory paged through disk so 1M-token conversations keep working inside any model window; 32K+ auto context on 16 GB machines, vision (images / video frames / `mmproj`), PDF & DOCX attachments, read-aloud TTS + dictation, orphan-proof engine lifecycle, lossless speculative decoding (MTP/DFlash n-gram), Stream Engine on autopilot, machine-aware Hub search, an OpenAI-compatible API gateway, agent tools, MCP, the web UI and the packaged desktop app — implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
+> **Status: v0.9.0.** The **Graph Memory Engine** distills chats into a temporal knowledge graph for 2-hop recall beyond the active window; the Context Streaming Engine pages 1M-token conversations through disk inside any model window; 32K+ auto context on 16 GB machines, vision (images / video frames / `mmproj`), PDF & DOCX attachments, read-aloud TTS + dictation, orphan-proof engine lifecycle, lossless speculative decoding (MTP/DFlash + n-gram), Stream Engine on autopilot, machine-aware Hub search, an OpenAI-compatible API gateway, agent tools, MCP, the web UI and the packaged desktop app — tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
 
 ---
 
@@ -88,6 +88,12 @@ When a sparse-MoE model is too large to keep resident but fits on disk, MeowAI s
 - **Watchdog + parent death.** Every `llama-server` runs with a companion watchdog (`meowd watchdog --parent <daemon-pid> --target <llama-pid>`) that kills the server the moment the daemon disappears — even on `kill -9`. The daemon records its live PID/port in `run/engine.json`, exposes authenticated `POST /api/shutdown` for clean stops, and honors `MEOWAI_PARENT_PID` (the desktop shell passes its PID) to shut down when the app dies.
 - **Boot sweep.** On startup the daemon reaps any `llama-server` recorded in a stale `run/engine.json` and any untracked process launched from its own `llama-server` binary — orphans from crashes, force-quits or older builds never linger.
 - **Verified.** `osascript -e 'quit app "MeowAI"'` with a model loaded leaves **zero** `llama-server` / `meowd` / app processes; `kill -9 <meowd>` and parent-death tests both cleaned up within 1–2 s.
+
+### 🕸 Graph Memory Engine — fast, accurate recall beyond the window
+
+- Every chat is distilled into a compact **temporal knowledge graph** — entities (people, concepts, identifiers, acronyms, codes) linked to the turns that mention them, with co-occurrence and adjacency edges. The graph is stored next to the transcript in `~/.meowai/context/graph/<id>.json` and synced with the session (`POST /api/context/graph/{id}`).
+- When a conversation outgrows the active model window, the Context Streaming Engine keeps recent turns and recalls older ones by **2-hop graph traversal** from the entities in your question, combined with BM25 lexical matching and an archive digest. No embedding model, no GPU cost: a 4,000-message graph builds in ~110 ms and a query resolves in ~10 ms in the browser.
+- Verified: a 116-message / 101 KB chat at an 8,192-token window, asked *“What is the secret code Maya Chen’s team uses?”* — facts from two separate old turns were bridged through the graph and the model answered **APRICOT-42** (`ctx 9,192 tok · 68 paged · 3 recalled · graph 10 ent · 2-hop`, 22.8 tok/s).
 
 ### 🧠 Context Streaming Engine — long chats inside any window
 

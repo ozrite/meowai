@@ -877,3 +877,7 @@ body { font-size: 13.5px; -webkit-font-smoothing: antialiased; }
 .ctx-stream-box .check-row { display: flex; align-items: center; gap: 8px; margin: 0; }
 .ctx-stream-box input[type='checkbox'] { accent-color: var(--accent); width: 14px; height: 14px; }
 .ctx-stream-box code { font-size: 11px; }
+
+/* ---- Graph Memory line in the composer foot ---- */
+.composer-foot-note .live-note { line-height: 1.5; }
+.ctx-stream-box b { font-weight: 650; }

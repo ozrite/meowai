@@ -34,6 +34,14 @@ pub fn sessions_dir(config: &Config) -> PathBuf {
     config.home.join("context").join("sessions")
 }
 
+/// Directory holding client-built Graph Memory snapshots (`context/graph/<chat>.json`).
+pub fn graph_dir(config: &Config) -> PathBuf {
+    config.home.join("context").join("graph")
+}
+
+/// Hard cap for one Graph Memory snapshot file.
+pub const MAX_GRAPH_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn valid_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_ID_LEN
@@ -183,7 +191,48 @@ pub fn delete_session(config: &Config, id: &str) -> Result<bool> {
         Err(e) => return Err(anyhow!("removing {}: {e}", path.display())),
     }
     let _ = fs::remove_file(&meta);
+    delete_graph(config, id);
     Ok(existed)
+}
+
+fn graph_path(config: &Config, id: &str) -> Result<PathBuf> {
+    if !valid_session_id(id) {
+        bail!("invalid session id (use up to 80 letters, digits, '-' or '_')");
+    }
+    Ok(graph_dir(config).join(format!("{id}.json")))
+}
+
+/// Atomically persist a Graph Memory snapshot for one chat. Valid JSON is
+/// required; the file is written 0600 on Unix and capped separately from
+/// session bodies so an oversized graph can never hurt the session store.
+pub fn put_graph(config: &Config, id: &str, raw: &[u8]) -> Result<PathBuf> {
+    if raw.len() > MAX_GRAPH_BYTES {
+        bail!(
+            "graph snapshot is too large ({} MB; limit {} MB)",
+            raw.len() / (1024 * 1024),
+            MAX_GRAPH_BYTES / (1024 * 1024)
+        );
+    }
+    serde_json::from_slice::<Value>(raw).map_err(|e| anyhow!("invalid graph JSON: {e}"))?;
+    let path = graph_path(config, id)?;
+    let dir = graph_dir(config);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let tmp = dir.join(format!(".{id}.json.tmp"));
+    fs::write(&tmp, raw).with_context(|| format!("writing {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).with_context(|| format!("moving {}", path.display()))?;
+    Ok(path)
+}
+
+/// Best-effort removal of a chat's graph snapshot.
+pub fn delete_graph(config: &Config, id: &str) {
+    if let Ok(path) = graph_path(config, id) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Bytes currently used by all stored conversation files.

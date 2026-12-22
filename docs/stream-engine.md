@@ -149,3 +149,7 @@ them.
 5. **Fork build pipeline** — once a toolchain is present, a
    `scripts/build-runtime.sh` will build the patched llama.cpp per platform
    and `meowai runtime install` will prefer it when present.
+
+## Graph Memory Engine (v0.9)
+
+Conversation memory beyond the model window is recalled through a client-side temporal knowledge graph (`apps/web/src/graphMemory.ts`) persisted at `~/.meowai/context/graph/<id>.json`. The pager keeps recent turns verbatim and adds 2-hop graph recall from the question's entities plus BM25 fallback, so multi-hop facts split across old messages are answered correctly without embeddings, extra RAM, or server round-trips. Measured on a 16 GB M3 with Qwen3.5 4B at an 8,192-token window: a 116-message / 101 KB chat answered "APRICOT-42" with stats `ctx 9,192 tok · 68 paged · 3 recalled · graph 10 ent · 2-hop` (22.8 tok/s); 4,000-message graph build 110 ms, query 10.5 ms.

@@ -190,6 +190,7 @@ pub fn build_router(state: AppState) -> Router {
                 .put(context_session_put)
                 .delete(context_session_delete),
         )
+        .route("/api/context/graph/{id}", post(context_graph_put))
         .route("/api/voice/voices", get(voice_voices))
         .route("/api/voice/speak", post(voice_speak))
         .route("/api/voice/transcribe", post(voice_transcribe))
@@ -1474,6 +1475,33 @@ async fn context_session_delete(
     }
     let removed = context::delete_session(&state.config, &id).map_err(ApiError::internal)?;
     Ok(Json(json!({ "removed": removed, "id": id })))
+}
+
+/// Persist a client-built Graph Memory snapshot under `context/graph/<id>.json`.
+async fn context_graph_put(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<Value>> {
+    require(&auth, "chat")?;
+    if !context::valid_session_id(&id) {
+        return Err(ApiError::bad("invalid session id"));
+    }
+    if body.len() > context::MAX_GRAPH_BYTES {
+        return Err(ApiError::bad(format!(
+            "graph snapshot is too large ({} MB; limit {} MB)",
+            body.len() / (1024 * 1024),
+            context::MAX_GRAPH_BYTES / (1024 * 1024)
+        )));
+    }
+    let path = context::put_graph(&state.config, &id, &body)
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok(Json(json!({
+        "saved": true,
+        "bytes": body.len(),
+        "path": path.display().to_string(),
+    })))
 }
 
 // ---- voice: spoken replies + dictation -----------------------------------

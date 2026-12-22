@@ -2,6 +2,19 @@
 
 All notable changes to MeowAI are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] — 2026-12-22
+
+The "Graph Memory Engine" release: conversation memory becomes a compact knowledge graph, so long chats stay fast, accurate and unconstrained.
+
+### Added
+- **Graph Memory Engine (`apps/web/src/graphMemory.ts`).** Every conversation is distilled into a small temporal knowledge graph: turns are linked to the entities they mention (capitalized names, acronyms, identifiers like `APRICOT-42`, emails, URLs, numbers) with co-occurrence and adjacency edges. The graph snapshots next to the transcript in `~/.meowai/context/graph/<id>.json` (atomic 0600 writes, deleted with the session) via `POST /api/context/graph/{id}` and re-hydrates with the session (`GET /api/context/sessions/{id}` includes `graph`).
+- **Graph-aware recall in the Context Streaming Engine.** When a chat outgrows the active model window, the pager keeps recent turns and recalls older passages with **2-hop graph traversal** from the entities in your question (question entity → linked entities → linked turns), plus BM25 lexical matching and an archive digest. Replies show `graph N ent · 2-hop`; the composer foot shows `Context stream: … · N paged to disk · M recalled via graph (N ent · E links · 2-hop)`.
+- **Measured / verified:** 116-message, 101 KB chat at an 8,192-token window; *"What is the secret code Maya Chen's team uses?"* → facts from two separate old turns linked through the graph → model answered **APRICOT-42** (`ctx 9,192 tok · 68 paged · 3 recalled · graph 10 ent · 2-hop`, 22.8 tok/s). Node benchmarks: 4,000-message graph build 110 ms, query 10.5 ms; unrelated questions don't pull unrelated facts. 36 Rust tests, strict TS + Vite build pass.
+- Landing page: new "Graph Memory Engine" feature card and chat screenshot.
+
+### Changed
+- Version 0.9.0 across daemon, CLI, web UI, desktop shell and installers.
+
 ## [0.8.0] — 2026-12-22
 
 The "Context Streaming Engine" release: chat memory is paged through disk so conversations up to **1M tokens** keep working inside any model window.

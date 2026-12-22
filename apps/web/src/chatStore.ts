@@ -351,6 +351,16 @@ export function patchMessage(
   emit();
 }
 
+/** Persist a Graph Memory snapshot for a chat; records `graphPersisted` on the session. */
+export function persistGraph(sid: string, snapshot: Record<string, unknown>): void {
+  const builtAt = typeof snapshot.builtAt === 'number' ? snapshot.builtAt : Date.now();
+  api.contextGraph(sid, snapshot).catch(() => undefined);
+  sessions = sessions.map((s) => (s.id === sid && s.graphPersisted !== builtAt ? { ...s, graphPersisted: builtAt } : s));
+  persistNow();
+  scheduleSync(sid);
+  emit();
+}
+
 export function appendMessages(sid: string, msgs: ChatMessage[]): void {
   sessions = sessions.map((s) =>
     s.id === sid ? { ...s, messages: [...s.messages, ...msgs], updatedAt: Date.now() } : s,

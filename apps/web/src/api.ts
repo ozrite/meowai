@@ -159,6 +159,12 @@ export const api = {
     }),
   contextDelete: (id: string) =>
     request<{ removed: boolean; id: string }>(`/api/context/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  /** Persist the client-built Graph Memory snapshot (JSON) under ~/.meowai/context/graph. */
+  contextGraph: (id: string, graph: unknown) =>
+    request<{ saved: boolean; path?: string; bytes?: number }>(`/api/context/graph/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: JSON.stringify(graph),
+    }),
 
   keys: () => request<{ keys: PublicKey[]; availableScopes: string[] }>('/api/keys'),
   createKey: (name: string, scopes: string[]) =>

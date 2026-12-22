@@ -14,6 +14,7 @@ import {
   getInflight,
   hydrateFromDaemon,
   patchMessage,
+  persistGraph,
   renameSession,
   setActiveSession,
   setInflight,
@@ -787,11 +788,13 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
         const lastUserMsg = [...wire].reverse().find((m) => m.role === "user");
         const pagerQuery = [lastUserMsg?.content ?? "", ...(lastUserMsg?.files?.map((f) => f.name) ?? [])].join(" ");
         const pagedTurn = pageConversation({
+          key: sid,
           messages: wire,
           query: pagerQuery,
           budgetTokens: promptBudget,
           logicalLimit: cfg.memoryTokens,
           enabled: cfg.contextStreaming,
+          onGraph: (snapshot) => persistGraph(sid, snapshot),
         });
         const wireForModel = pagedTurn.messages;
         const pagerStats = pagedTurn.stats;
@@ -1862,7 +1865,10 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     if (st?.durationMs) metaBits.push(formatDuration(st.durationMs / 1000));
     if (st?.firstTokenMs !== undefined) metaBits.push(`first token ${(st.firstTokenMs / 1000).toFixed(1)}s`);
     if (m.pager && (m.pager.pagedMessages > 0 || m.pager.limited)) {
-      metaBits.push(`ctx ${m.pager.activeTokens.toLocaleString()} tok · ${m.pager.pagedMessages.toLocaleString()} paged · ${m.pager.retrievedMessages} recalled`);
+      const graphBit = m.pager.retrieval === "graph" && m.pager.graphEntities
+        ? ` · graph ${m.pager.graphEntities.toLocaleString()} ent${m.pager.graphHops ? " · 2-hop" : ""}`
+        : "";
+      metaBits.push(`ctx ${m.pager.activeTokens.toLocaleString()} tok · ${m.pager.pagedMessages.toLocaleString()} paged · ${m.pager.retrievedMessages} recalled${graphBit}`);
     }
 
     return (
@@ -2644,7 +2650,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                 <div className="ctx-stream-box">
                   <div className="row between">
                     <b className="small">
-                      <Icon name="disk" size={14} /> Context streaming (disk-paged memory)
+                      <Icon name="disk" size={14} /> Context streaming (Graph Memory + disk paging)
                     </b>
                     <span className={cx("pill", settings.contextStreaming ? "ok" : "outline")}>
                       {settings.contextStreaming ? "On" : "Off"}
@@ -2674,9 +2680,10 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                   </label>
                   <span className="tiny muted">
                     When a chat outgrows the active model window, older turns stay on disk in <code>~/.meowai/context</code> and
-                    each request gets the recent turns plus the most relevant recalled passages — so chats up to 1M tokens keep
-                    working without an oversized context in RAM. Bigger RAM/GPU raises the active window and speed; smaller machines
-                    simply stream from disk.
+                    each request gets the recent turns plus passages recalled through the <b>Graph Memory Engine</b> (turns ↔ entities ↔
+                    co-occurrence, two-hop lookup). Chats up to 1M tokens keep working without an oversized context in RAM, and a fact
+                    stored in one message can be pulled in when another message only mentions the related entity. Bigger RAM/GPU raises the
+                    active window and speed; smaller machines simply stream from disk.
                   </span>
                 </div>
                 <div className="tiny muted">
@@ -2706,7 +2713,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
               return (
                 <span className="live-note">
                   {" "}
-                  · Context stream: {p.keptMessages.toLocaleString()} msgs ({p.activeTokens.toLocaleString()} tok active) · {p.pagedMessages.toLocaleString()} paged to disk · {p.retrievedMessages} recalled · memory {p.logicalTokens.toLocaleString()}/{p.limit.toLocaleString()} tok{p.limited ? " · limit reached" : ""}
+                  · Context stream: {p.keptMessages.toLocaleString()} msgs ({p.activeTokens.toLocaleString()} tok active) · {p.pagedMessages.toLocaleString()} paged to disk · {p.retrievedMessages} recalled{p.retrieval === "graph" && p.graphEntities ? ` via graph (${p.graphEntities.toLocaleString()} ent · ${(p.graphEdges ?? 0).toLocaleString()} links${p.graphHops ? " · 2-hop" : ""})` : ""} · memory {p.logicalTokens.toLocaleString()}/{p.limit.toLocaleString()} tok{p.limited ? " · limit reached" : ""}
                 </span>
               );
             })()}

@@ -481,6 +481,12 @@ export interface PagerStats {
   budget: number;
   limit: number;
   limited: boolean;
+  /** Which retriever produced the recalled passages. */
+  retrieval?: 'graph' | 'lexical' | 'none';
+  graphEntities?: number;
+  graphEdges?: number;
+  graphHops?: number;
+  matchedEntities?: string[];
 }
 
 export interface ChatMessage {
@@ -523,6 +529,8 @@ export interface ContextSessionMeta {
 
 export interface ChatSession {
   id: string;
+  /** Timestamp (ms) of the last Graph Memory snapshot persisted for this chat. */
+  graphPersisted?: number;
   title: string;
   createdAt: number;
   updatedAt: number;
