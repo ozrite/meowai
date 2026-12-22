@@ -2,6 +2,21 @@
 
 All notable changes to MeowAI are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] — 2026-12-22
+
+The "leaner, faster context" release: Context Streaming Engine 2.0.
+
+### Changed
+- **Graph recall is now index-backed** — inverted postings (`termTurns`) for direct term scoring and an `entityIndex` hash map for entity seeding replace full scans of every message and re-splitting of every entity key. Warm query time dropped **4.86 ms → 0.75 ms (6.5×)** on a 4,000-message corpus.
+- **Incremental graph updates** — appending messages extends the cached graph in O(new messages) instead of rebuilding: **~2.6 ms** per appended message vs ~60 ms before (**≈23×**); edited or rewound history still triggers a full rebuild.
+- **Tighter prompt budgets + precision gate** — recent share 62% → 58%, recall share 36% → 24%, digest ≤10% → ≤5%, and only graph hits scoring above `max(0.7, top×0.28)` (max 8 passages) are recalled. At the same 7/7 accuracy on the 4,000-message bench, **active prompt tokens fell 41%** (13,680 → 8,049 at a 16K budget), recalled passages per question went **31.6 → 1.13**, and spurious recall on an unrelated question went **1 → 0**.
+- Reply meta and the composer footer now show recall latency (`· 0.7 ms`) and graph mode (`indexed` / `incremental`).
+- New [`docs/context-engine.md`](docs/context-engine.md) with the algorithm, benchmark table and reproduction steps (`scripts/ctx-bench/bench.mjs`).
+
+### Verified
+- Benchmark: 4,000 messages (~646K tokens), 8 questions, 3 budgets — see table above; one-time cold build cost +7% (67.5 → 72.2 ms) for the indexes.
+- `npm run typecheck` + Vite build pass; Rust test suite unchanged and green.
+
 ## [0.9.0] — 2026-12-22
 
 The "Graph Memory Engine" release: conversation memory becomes a compact knowledge graph, so long chats stay fast, accurate and unconstrained.

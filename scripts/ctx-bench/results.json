@@ -1,0 +1,477 @@
+{
+  "when": "2026-12-22T03:29:21.105Z",
+  "messages": 4000,
+  "budgets": [
+    5632,
+    13824,
+    30208
+  ],
+  "before": {
+    "name": "v0.9.0-before",
+    "budgets": {
+      "5632": {
+        "avgActiveTokens": 5580,
+        "avgRetrieved": 13.63,
+        "avgRetrievedTokens": 2013,
+        "avgPaged": 3966,
+        "accuracyHits": 7,
+        "answerable": 7,
+        "spuriousUnrelated": 1,
+        "per": [
+          {
+            "q": "What is the launch code for the project led by Maya Chen?",
+            "hit": true,
+            "got": 15,
+            "active": 5606,
+            "retrievedTok": 2018
+          },
+          {
+            "q": "What budget was approved for the lighthouse renovation?",
+            "hit": true,
+            "got": 13,
+            "active": 5583,
+            "retrievedTok": 2027
+          },
+          {
+            "q": "How many nodes does the Helios cluster run on?",
+            "hit": true,
+            "got": 14,
+            "active": 5563,
+            "retrievedTok": 1981
+          },
+          {
+            "q": "What is the vendor contract renewal code?",
+            "hit": true,
+            "got": 14,
+            "active": 5551,
+            "retrievedTok": 1988
+          },
+          {
+            "q": "Who completed the Berlin data migration?",
+            "hit": true,
+            "got": 13,
+            "active": 5587,
+            "retrievedTok": 2027
+          },
+          {
+            "q": "What account identifier does Atlas Bank use for settlement?",
+            "hit": true,
+            "got": 13,
+            "active": 5589,
+            "retrievedTok": 2027
+          },
+          {
+            "q": "What did Priya Nair say about the research group?",
+            "hit": true,
+            "got": 15,
+            "active": 5595,
+            "retrievedTok": 2010
+          },
+          {
+            "q": "What is the weather in Tokyo on Friday?",
+            "hit": false,
+            "got": 12,
+            "active": 5568,
+            "retrievedTok": 2024
+          }
+        ]
+      },
+      "13824": {
+        "avgActiveTokens": 13680,
+        "avgRetrieved": 31.63,
+        "avgRetrievedTokens": 4953,
+        "avgPaged": 3919,
+        "accuracyHits": 7,
+        "answerable": 7,
+        "spuriousUnrelated": 1,
+        "per": [
+          {
+            "q": "What is the launch code for the project led by Maya Chen?",
+            "hit": true,
+            "got": 33,
+            "active": 13693,
+            "retrievedTok": 4945
+          },
+          {
+            "q": "What budget was approved for the lighthouse renovation?",
+            "hit": true,
+            "got": 31,
+            "active": 13690,
+            "retrievedTok": 4974
+          },
+          {
+            "q": "How many nodes does the Helios cluster run on?",
+            "hit": true,
+            "got": 32,
+            "active": 13673,
+            "retrievedTok": 4932
+          },
+          {
+            "q": "What is the vendor contract renewal code?",
+            "hit": true,
+            "got": 32,
+            "active": 13638,
+            "retrievedTok": 4915
+          },
+          {
+            "q": "Who completed the Berlin data migration?",
+            "hit": true,
+            "got": 31,
+            "active": 13693,
+            "retrievedTok": 4973
+          },
+          {
+            "q": "What account identifier does Atlas Bank use for settlement?",
+            "hit": true,
+            "got": 31,
+            "active": 13696,
+            "retrievedTok": 4974
+          },
+          {
+            "q": "What did Priya Nair say about the research group?",
+            "hit": true,
+            "got": 33,
+            "active": 13682,
+            "retrievedTok": 4937
+          },
+          {
+            "q": "What is the weather in Tokyo on Friday?",
+            "hit": false,
+            "got": 30,
+            "active": 13675,
+            "retrievedTok": 4971
+          }
+        ]
+      },
+      "30208": {
+        "avgActiveTokens": 30047,
+        "avgRetrieved": 65.5,
+        "avgRetrievedTokens": 10838,
+        "avgPaged": 3823,
+        "accuracyHits": 7,
+        "answerable": 7,
+        "spuriousUnrelated": 1,
+        "per": [
+          {
+            "q": "What is the launch code for the project led by Maya Chen?",
+            "hit": true,
+            "got": 67,
+            "active": 30102,
+            "retrievedTok": 10872
+          },
+          {
+            "q": "What budget was approved for the lighthouse renovation?",
+            "hit": true,
+            "got": 65,
+            "active": 30014,
+            "retrievedTok": 10814
+          },
+          {
+            "q": "How many nodes does the Helios cluster run on?",
+            "hit": true,
+            "got": 66,
+            "active": 30059,
+            "retrievedTok": 10836
+          },
+          {
+            "q": "What is the vendor contract renewal code?",
+            "hit": true,
+            "got": 66,
+            "active": 30047,
+            "retrievedTok": 10842
+          },
+          {
+            "q": "Who completed the Berlin data migration?",
+            "hit": true,
+            "got": 65,
+            "active": 30017,
+            "retrievedTok": 10813
+          },
+          {
+            "q": "What account identifier does Atlas Bank use for settlement?",
+            "hit": true,
+            "got": 64,
+            "active": 29986,
+            "retrievedTok": 10788
+          },
+          {
+            "q": "What did Priya Nair say about the research group?",
+            "hit": true,
+            "got": 67,
+            "active": 30091,
+            "retrievedTok": 10864
+          },
+          {
+            "q": "What is the weather in Tokyo on Friday?",
+            "hit": false,
+            "got": 64,
+            "active": 30058,
+            "retrievedTok": 10872
+          }
+        ]
+      }
+    },
+    "coldFirstCallMs": 67.51,
+    "coldMode": "n/a",
+    "coldGraphEntities": 3917,
+    "coldGraphEdges": 15826,
+    "warmQueryMsAvg": 4.863,
+    "appendMs": [
+      {
+        "ms": 61.934,
+        "mode": "n/a"
+      },
+      {
+        "ms": 62.277,
+        "mode": "n/a"
+      },
+      {
+        "ms": 60.813,
+        "mode": "n/a"
+      },
+      {
+        "ms": 58.575,
+        "mode": "n/a"
+      },
+      {
+        "ms": 57.084,
+        "mode": "n/a"
+      }
+    ],
+    "appendAvgMs": 60.137
+  },
+  "after": {
+    "name": "v0.10.0-after",
+    "budgets": {
+      "5632": {
+        "avgActiveTokens": 3293,
+        "avgRetrieved": 1.13,
+        "avgRetrievedTokens": 29,
+        "avgPaged": 3980,
+        "accuracyHits": 7,
+        "answerable": 7,
+        "spuriousUnrelated": 0,
+        "per": [
+          {
+            "q": "What is the launch code for the project led by Maya Chen?",
+            "hit": true,
+            "got": 2,
+            "active": 3338,
+            "retrievedTok": 57
+          },
+          {
+            "q": "What budget was approved for the lighthouse renovation?",
+            "hit": true,
+            "got": 1,
+            "active": 3285,
+            "retrievedTok": 26
+          },
+          {
+            "q": "How many nodes does the Helios cluster run on?",
+            "hit": true,
+            "got": 2,
+            "active": 3324,
+            "retrievedTok": 46
+          },
+          {
+            "q": "What is the vendor contract renewal code?",
+            "hit": true,
+            "got": 1,
+            "active": 3283,
+            "retrievedTok": 27
+          },
+          {
+            "q": "Who completed the Berlin data migration?",
+            "hit": true,
+            "got": 1,
+            "active": 3288,
+            "retrievedTok": 25
+          },
+          {
+            "q": "What account identifier does Atlas Bank use for settlement?",
+            "hit": true,
+            "got": 1,
+            "active": 3291,
+            "retrievedTok": 26
+          },
+          {
+            "q": "What did Priya Nair say about the research group?",
+            "hit": true,
+            "got": 1,
+            "active": 3285,
+            "retrievedTok": 23
+          },
+          {
+            "q": "What is the weather in Tokyo on Friday?",
+            "hit": false,
+            "got": 0,
+            "active": 3247,
+            "retrievedTok": 0
+          }
+        ]
+      },
+      "13824": {
+        "avgActiveTokens": 8049,
+        "avgRetrieved": 1.13,
+        "avgRetrievedTokens": 29,
+        "avgPaged": 3953,
+        "accuracyHits": 7,
+        "answerable": 7,
+        "spuriousUnrelated": 0,
+        "per": [
+          {
+            "q": "What is the launch code for the project led by Maya Chen?",
+            "hit": true,
+            "got": 2,
+            "active": 8094,
+            "retrievedTok": 57
+          },
+          {
+            "q": "What budget was approved for the lighthouse renovation?",
+            "hit": true,
+            "got": 1,
+            "active": 8041,
+            "retrievedTok": 26
+          },
+          {
+            "q": "How many nodes does the Helios cluster run on?",
+            "hit": true,
+            "got": 2,
+            "active": 8080,
+            "retrievedTok": 46
+          },
+          {
+            "q": "What is the vendor contract renewal code?",
+            "hit": true,
+            "got": 1,
+            "active": 8039,
+            "retrievedTok": 27
+          },
+          {
+            "q": "Who completed the Berlin data migration?",
+            "hit": true,
+            "got": 1,
+            "active": 8044,
+            "retrievedTok": 25
+          },
+          {
+            "q": "What account identifier does Atlas Bank use for settlement?",
+            "hit": true,
+            "got": 1,
+            "active": 8047,
+            "retrievedTok": 26
+          },
+          {
+            "q": "What did Priya Nair say about the research group?",
+            "hit": true,
+            "got": 1,
+            "active": 8041,
+            "retrievedTok": 23
+          },
+          {
+            "q": "What is the weather in Tokyo on Friday?",
+            "hit": false,
+            "got": 0,
+            "active": 8003,
+            "retrievedTok": 0
+          }
+        ]
+      },
+      "30208": {
+        "avgActiveTokens": 17433,
+        "avgRetrieved": 1.13,
+        "avgRetrievedTokens": 29,
+        "avgPaged": 3895,
+        "accuracyHits": 7,
+        "answerable": 7,
+        "spuriousUnrelated": 0,
+        "per": [
+          {
+            "q": "What is the launch code for the project led by Maya Chen?",
+            "hit": true,
+            "got": 2,
+            "active": 17478,
+            "retrievedTok": 57
+          },
+          {
+            "q": "What budget was approved for the lighthouse renovation?",
+            "hit": true,
+            "got": 1,
+            "active": 17425,
+            "retrievedTok": 26
+          },
+          {
+            "q": "How many nodes does the Helios cluster run on?",
+            "hit": true,
+            "got": 2,
+            "active": 17464,
+            "retrievedTok": 46
+          },
+          {
+            "q": "What is the vendor contract renewal code?",
+            "hit": true,
+            "got": 1,
+            "active": 17423,
+            "retrievedTok": 27
+          },
+          {
+            "q": "Who completed the Berlin data migration?",
+            "hit": true,
+            "got": 1,
+            "active": 17428,
+            "retrievedTok": 25
+          },
+          {
+            "q": "What account identifier does Atlas Bank use for settlement?",
+            "hit": true,
+            "got": 1,
+            "active": 17431,
+            "retrievedTok": 26
+          },
+          {
+            "q": "What did Priya Nair say about the research group?",
+            "hit": true,
+            "got": 1,
+            "active": 17425,
+            "retrievedTok": 23
+          },
+          {
+            "q": "What is the weather in Tokyo on Friday?",
+            "hit": false,
+            "got": 0,
+            "active": 17387,
+            "retrievedTok": 0
+          }
+        ]
+      }
+    },
+    "coldFirstCallMs": 72.2,
+    "coldMode": "full",
+    "coldGraphEntities": 3917,
+    "coldGraphEdges": 15826,
+    "warmQueryMsAvg": 0.746,
+    "appendMs": [
+      {
+        "ms": 62.351,
+        "mode": "full"
+      },
+      {
+        "ms": 2.851,
+        "mode": "incremental"
+      },
+      {
+        "ms": 1.938,
+        "mode": "incremental"
+      },
+      {
+        "ms": 1.081,
+        "mode": "incremental"
+      },
+      {
+        "ms": 1.037,
+        "mode": "incremental"
+      }
+    ],
+    "appendAvgMs": 13.852
+  }
+}

@@ -1866,7 +1866,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     if (st?.firstTokenMs !== undefined) metaBits.push(`first token ${(st.firstTokenMs / 1000).toFixed(1)}s`);
     if (m.pager && (m.pager.pagedMessages > 0 || m.pager.limited)) {
       const graphBit = m.pager.retrieval === "graph" && m.pager.graphEntities
-        ? ` · graph ${m.pager.graphEntities.toLocaleString()} ent${m.pager.graphHops ? " · 2-hop" : ""}`
+        ? ` · graph ${m.pager.graphEntities.toLocaleString()} ent${m.pager.graphHops ? " · 2-hop" : ""}${m.pager.recallMs !== undefined ? ` · ${m.pager.recallMs} ms` : ""}`
         : "";
       metaBits.push(`ctx ${m.pager.activeTokens.toLocaleString()} tok · ${m.pager.pagedMessages.toLocaleString()} paged · ${m.pager.retrievedMessages} recalled${graphBit}`);
     }
@@ -2713,7 +2713,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
               return (
                 <span className="live-note">
                   {" "}
-                  · Context stream: {p.keptMessages.toLocaleString()} msgs ({p.activeTokens.toLocaleString()} tok active) · {p.pagedMessages.toLocaleString()} paged to disk · {p.retrievedMessages} recalled{p.retrieval === "graph" && p.graphEntities ? ` via graph (${p.graphEntities.toLocaleString()} ent · ${(p.graphEdges ?? 0).toLocaleString()} links${p.graphHops ? " · 2-hop" : ""})` : ""} · memory {p.logicalTokens.toLocaleString()}/{p.limit.toLocaleString()} tok{p.limited ? " · limit reached" : ""}
+                  · Context stream: {p.keptMessages.toLocaleString()} msgs ({p.activeTokens.toLocaleString()} tok active) · {p.pagedMessages.toLocaleString()} paged to disk · {p.retrievedMessages} recalled{p.retrieval === "graph" && p.graphEntities ? ` via graph (${p.graphEntities.toLocaleString()} ent · ${(p.graphEdges ?? 0).toLocaleString()} links${p.graphHops ? " · 2-hop" : ""}${p.recallMs !== undefined ? ` · ${p.recallMs} ms${p.graphMode === "incremental" ? " · incremental" : p.graphMode === "full" ? " · indexed" : ""}` : ""})` : ""} · memory {p.logicalTokens.toLocaleString()}/{p.limit.toLocaleString()} tok{p.limited ? " · limit reached" : ""}
                 </span>
               );
             })()}

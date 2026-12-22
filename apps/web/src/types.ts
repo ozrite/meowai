@@ -487,6 +487,10 @@ export interface PagerStats {
   graphEdges?: number;
   graphHops?: number;
   matchedEntities?: string[];
+  /** Wall-clock milliseconds spent building/querying the memory graph for this reply. */
+  recallMs?: number;
+  /** Graph cache status for this reply. */
+  graphMode?: 'full' | 'incremental' | 'cached';
 }
 
 export interface ChatMessage {
