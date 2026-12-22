@@ -39,7 +39,7 @@ pub fn profile_dump() {
             rows.sort_by(|a, b| b.1.0.partial_cmp(&a.1.0).unwrap_or(std::cmp::Ordering::Equal));
             let total: f64 = rows.iter().map(|(_, (secs, _))| *secs).sum();
             eprintln!("profile: total matvec {:.1} ms", total * 1000.0);
-            for (k, (secs, n)) in rows.into_iter().take(12) {
+            for (k, (secs, n)) in rows.into_iter().take(60) {
                 eprintln!("profile: {k} {:.1} ms ({n} calls, {:.1}%)", secs * 1000.0, secs / total * 100.0);
             }
         }
@@ -189,7 +189,10 @@ pub fn matvec(wd: &WeightData, t: &TensorInfo, x: &[f32]) -> Result<Vec<f32>> {
         && crate::quant::q8k_enabled()
         && matches!(
             ty,
-            crate::quant::GgmlType::Q4_K | crate::quant::GgmlType::Q6_K
+            crate::quant::GgmlType::Q4_K
+                | crate::quant::GgmlType::Q6_K
+                | crate::quant::GgmlType::IQ2_XXS
+                | crate::quant::GgmlType::Q2_K
         )
         && cols % 256 == 0;
     if use_q8k {
@@ -327,4 +330,101 @@ mod tests {
         let d = dot_row(GgmlType::F32, &bytes, &x).unwrap();
         assert!((d - (1.0 - 3.0)).abs() < 1e-6);
     }
+}
+
+/// Raw view of a quantized matrix + its activation vector for batched
+/// row-parallel products. Different specs may use different activations so
+/// MoE down projections can share one rayon pool.
+pub struct RawSpec<'a> {
+    pub name: &'a str,
+    pub ty: crate::quant::GgmlType,
+    pub cols: usize,
+    pub rows: usize,
+    pub bytes: &'a [u8],
+    pub x: &'a [f32],
+}
+
+/// Compute several matrix-vector products in one row-parallel rayon pool.
+/// Each row is computed with the same kernel as `matvec`, so results match
+/// the single-matrix path; only activation quantization and fan-out are shared.
+pub fn matvec_multi(specs: &[RawSpec<'_>]) -> Result<Vec<Vec<f32>>> {
+    use crate::quant::{dot_row_q8a, quantize_q8a_row, GgmlType};
+    let mut total_rows = 0usize;
+    let mut row_bytes = Vec::with_capacity(specs.len());
+    for s in specs {
+        if s.x.len() != s.cols {
+            bail!(
+                "batch matvec dim mismatch for {}: input len {}, expected {}",
+                s.name,
+                s.x.len(),
+                s.cols
+            );
+        }
+        let rb = s.ty.row_bytes(s.cols)?;
+        if s.bytes.len() < rb * s.rows {
+            bail!(
+                "tensor {} too small: {} bytes for {} rows of {}",
+                s.name,
+                s.bytes.len(),
+                s.rows,
+                rb
+            );
+        }
+        row_bytes.push(rb);
+        total_rows += s.rows;
+    }
+    if total_rows == 0 {
+        return Ok(vec![Vec::new(); specs.len()]);
+    }
+    let mut starts = Vec::with_capacity(specs.len() + 1);
+    starts.push(0usize);
+    for s in specs {
+        starts.push(starts.last().unwrap() + s.rows);
+    }
+    let q8_enabled = crate::quant::q8k_supported() && crate::quant::q8k_enabled();
+    let xqs: Vec<Option<Vec<crate::quant::Q8A>>> = specs
+        .iter()
+        .map(|s| {
+            if q8_enabled
+                && s.cols % 256 == 0
+                && matches!(
+                    s.ty,
+                    GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::IQ2_XXS | GgmlType::Q2_K
+                )
+            {
+                Some(quantize_q8a_row(s.x))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let _prof_t0 = if profile_on() { Some(std::time::Instant::now()) } else { None };
+    let flat: Vec<f32> = (0..total_rows)
+        .into_par_iter()
+        .map(|gi| {
+            let si = starts.partition_point(|&start| start <= gi) - 1;
+            let s = &specs[si];
+            let r = gi - starts[si];
+            let rb = row_bytes[si];
+            let row = &s.bytes[r * rb..(r + 1) * rb];
+            if let Some(q) = &xqs[si] {
+                dot_row_q8a(s.ty, row, q)
+            } else {
+                dot_row(s.ty, row, s.x).unwrap_or(0.0)
+            }
+        })
+        .collect();
+    if let Some(t0) = _prof_t0 {
+        // Attribute the whole batch to the first spec so MoE batches stay visible.
+        if let Some(first) = specs.first() {
+            profile_add(first.name, t0.elapsed().as_secs_f64());
+        }
+    }
+    let mut out = Vec::with_capacity(specs.len());
+    let mut off = 0usize;
+    for s in specs {
+        out.push(flat[off..off + s.rows].to_vec());
+        off += s.rows;
+    }
+    Ok(out)
 }

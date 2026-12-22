@@ -10,6 +10,7 @@ pub struct Tokenizer {
     vocab: HashMap<String, u32>,
     pub tokens: Vec<String>,
     merges: HashMap<String, u32>,
+    specials: Vec<(String, u32)>,
     b2u: [char; 256],
     u2b: HashMap<char, u8>,
     pub bos: Option<u32>,
@@ -71,6 +72,15 @@ impl Tokenizer {
                 merges.entry(format!("{a} {b}")).or_insert(rank as u32);
             }
         }
+        let mut specials: Vec<(String, u32)> = tokens
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                (t.starts_with("<|") && t.ends_with("|>")) || *t == "<think>" || *t == "</think>"
+            })
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         let (b2u, u2b) = bytes_to_unicode();
         let find_id = |suffix: &str, arr_key: &str| -> Option<u32> {
             gguf.meta_u64(&format!("tokenizer.ggml.{arr_key}"))
@@ -93,6 +103,7 @@ impl Tokenizer {
             vocab,
             tokens,
             merges,
+            specials,
             b2u,
             u2b,
             bos,
@@ -326,6 +337,60 @@ impl Tokenizer {
             ids.extend(self.bpe_piece(&piece)?);
         }
         Ok(ids)
+    }
+
+    /// Encode chat templates: recognized special tokens (`<|im_start|>`,
+    /// `<|im_end|>`, `<think>`, ...) become their single vocabulary id; all
+    /// other text is encoded normally.
+    pub fn encode_with_special(&self, text: &str) -> Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        let mut plain = String::new();
+        let mut i = 0usize;
+        let bytes = text.as_bytes();
+        while i < text.len() {
+            let rest = &text[i..];
+            let mut matched = None;
+            for (tok, id) in &self.specials {
+                if rest.starts_with(tok.as_str()) {
+                    matched = Some((tok.len(), *id));
+                    break;
+                }
+            }
+            if let Some((len, id)) = matched {
+                if !plain.is_empty() {
+                    ids.extend(self.encode(&plain)?);
+                    plain.clear();
+                }
+                ids.push(id);
+                i += len;
+            } else {
+                let ch = rest.chars().next().unwrap();
+                plain.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        if !plain.is_empty() {
+            ids.extend(self.encode(&plain)?);
+        }
+        let _ = bytes;
+        Ok(ids)
+    }
+
+    /// Raw UTF-8 bytes for one token (special tokens emit their literal text).
+    pub fn token_bytes(&self, id: u32) -> Vec<u8> {
+        let Some(tok) = self.tokens.get(id as usize) else {
+            return Vec::new();
+        };
+        let mut bytes = Vec::new();
+        for ch in tok.chars() {
+            if let Some(&b) = self.u2b.get(&ch) {
+                bytes.push(b);
+            } else {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        bytes
     }
 
     pub fn decode(&self, ids: &[u32]) -> String {

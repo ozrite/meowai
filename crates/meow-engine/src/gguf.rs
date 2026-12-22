@@ -152,16 +152,9 @@ impl TensorInfo {
 
     pub fn nbytes(&self) -> Result<usize> {
         let cols = self.cols();
-        let rows = self.rows();
-        if self.dims.len() > 2 {
-            bail!(
-                "tensor {} has {} dims; only 1D/2D are supported",
-                self.name,
-                self.dims.len()
-            );
-        }
+        let rows: u64 = self.dims.iter().skip(1).copied().product::<u64>().max(1);
         let row_b = self.ty.row_bytes(cols)?;
-        Ok(row_b * rows)
+        Ok(row_b * rows as usize)
     }
 }
 
@@ -393,6 +386,7 @@ impl GgufFile {
 pub struct WeightData {
     bytes: &'static [u8],
     owned: Option<Vec<u8>>,
+    file: File,
     data_offset: u64,
 }
 
@@ -429,15 +423,18 @@ impl WeightData {
             Ok(Self {
                 bytes,
                 owned: None,
+                file,
                 data_offset,
             })
         }
         #[cfg(not(unix))]
         {
+            let file = File::open(path)?;
             let bytes = std::fs::read(path)?;
             Ok(Self {
                 bytes: &[],
                 owned: Some(bytes),
+                file,
                 data_offset,
             })
         }
@@ -464,6 +461,37 @@ impl WeightData {
 
     pub fn file_len(&self) -> usize {
         self.raw().len()
+    }
+
+    /// Read a tensor byte range through the file descriptor instead of
+    /// touching the mmap. Used for streamed MoE experts so they do not
+    /// compete with the mapped dense weights for resident file pages.
+    pub fn read_range(&self, tensor_offset: u64, len: usize) -> Result<Vec<u8>> {
+        let abs = self.data_offset + tensor_offset;
+        let file_len = if cfg!(unix) {
+            self.raw().len() as u64
+        } else {
+            self.owned.as_ref().map(|v| v.len() as u64).unwrap_or(0)
+        };
+        if abs + len as u64 > file_len {
+            bail!("read range {abs}+{len} beyond file length {file_len}");
+        }
+        let mut buf = vec![0u8; len];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file
+                .read_exact_at(&mut buf, abs)
+                .with_context(|| format!("pread {len} bytes at {abs}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = self.file.try_clone()?;
+            f.seek(SeekFrom::Start(abs))?;
+            f.read_exact(&mut buf)?;
+        }
+        Ok(buf)
     }
 }
 

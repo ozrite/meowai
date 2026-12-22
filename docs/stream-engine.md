@@ -126,6 +126,19 @@ in Chat (`loaded.spec`: `mtp n=4`, `dflash n=2`, or `ngram`).
 
 A multimodal projector (an `mmproj` GGUF) rides alongside the language model: the daemon downloads it into the model's group as a ledger-tracked `projector` artifact, and `engine.rs` appends `--mmproj <abs path>` **on the first launch attempt only**. If llama.cpp refuses the projector/model pairing, the retry omits it so text chat still loads. `LoadedInfo.vision` reports `vision (<file>.gguf)` and Chat shows `vision (…)` under the model selector. Projector files are ranked by quant (Q8_0 → Q6_K → Q5_K_M → Q4_K_M → BF16/F16 → F32). Verified with Qwen3.5 4B + `mmproj-Q8_0`: a 16×16 blue square + "What color is the square?" answered `Blue` at temp 0.
 
+## Native Rust engine (opt-in, experimental)
+
+`MEOWAI_ENGINE=rust` switches `meowd` from `llama-server` to the native Rust
+`meow-engine serve` binary (see [docs/rust-engine.md](rust-engine.md)). It
+implements the Qwen3.5-4B hybrid dense model and a Qwen4-35B-A3B (`qwen4exp`)
+MoE streaming path with a 1–4 GiB LRU expert cache (`MEOWAI_EXPERT_CACHE_MIB`),
+`pread` expert reads bypassing the page cache, parallel miss loading and union
+batching of active expert matvecs. On the M3 16 GB Qwen4 IQ2_XXS benchmark it
+reaches **5.3–6.4 tok/s decode / 4.1–6.0 tok/s prefill** with coherent output,
+versus llama.cpp Stream+MTP's 15.3–18.3 tok/s decode (no MTP, Metal MoE kernels
+or batched prefill in Rust yet). The 4B dense model is faster than llama.cpp
+Metal on this machine (15.1 vs 10.9 tok/s). The default remains llama.cpp.
+
 ## Roadmap — beyond the llama.cpp launch profile
 
 These are the kernel-level improvements that need a compiled fork of

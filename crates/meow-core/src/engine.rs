@@ -423,11 +423,22 @@ impl Engine {
             .collect();
         projectors.sort_by(|a, b| a.0.cmp(&b.0));
         let projector = projectors.into_iter().next();
-        let llama = resolve_llama_server(cfg).ok_or_else(|| {
-            anyhow!(
+        let use_rust_engine = env_rust_engine();
+        let rust_bin = if use_rust_engine {
+            Some(resolve_meow_engine(cfg).ok_or_else(|| {
+                anyhow!(
+                    "MEOWAI_ENGINE=rust but the meow-engine binary was not found. Build it with `cargo build --release -p meow-engine` or set MEOWAI_ENGINE_BIN."
+                )
+            })?)
+        } else {
+            None
+        };
+        let llama = resolve_llama_server(cfg).unwrap_or_default();
+        if !use_rust_engine && !llama.is_file() {
+            return Err(anyhow!(
                 "llama-server runtime was not found. Run scripts/meowai.sh runtime install or set MEOWAI_LLAMA_SERVER."
-            )
-        })?;
+            ));
+        }
         arts.sort_by(|a, b| {
             a.group_order
                 .cmp(&b.group_order)
@@ -490,7 +501,7 @@ impl Engine {
         // with the MeowAI Stream Engine first: hot experts in a GPU-accessible
         // MoE cache, cold experts + Engram tables streamed from SSD with
         // direct I/O. The standard llama.cpp profile stays as the fallback.
-        let caps = if stream_candidate {
+        let caps = if stream_candidate && !use_rust_engine {
             stream::probe_runtime(&llama).await
         } else {
             stream::RuntimeCaps::default()
@@ -526,7 +537,64 @@ impl Engine {
             disk_ok: fit.disk_space_needed_bytes <= fit.available_disk_bytes,
         };
         // Launch attempts: [Stream, Standard] for streamed MoE, else [Standard].
-        let attempt_count = stream::plan_launch(&plan_input, 1).len();
+        // The opt-in native Rust engine has a single launch profile.
+        let rust_spec: Option<stream::LaunchSpec> = if use_rust_engine {
+            let rust_ctx = if stream_candidate && ctx_override.is_none() {
+                ctx.min(32_768).min(model_max_ctx)
+            } else {
+                ctx
+            };
+            let cache_mib = env_u32("MEOWAI_STREAM_MIB")
+                .or_else(|| env_u32("MEOWAI_EXPERT_CACHE_MIB"))
+                .unwrap_or_else(|| {
+                    let ram_mib = (hw.total_ram_bytes / (1024 * 1024)) as u32;
+                    ram_mib
+                        .saturating_sub(cfg.reserve_ram_mib.min(u32::MAX as u64) as u32)
+                        .saturating_div(4)
+                        .clamp(1024, 4096)
+                });
+            let mode = if fit.is_moe {
+                stream::EngineMode::Stream
+            } else {
+                stream::EngineMode::Standard
+            };
+            Some(stream::LaunchSpec {
+                mode,
+                args: vec![
+                    "serve".to_string(),
+                    primary_path.display().to_string(),
+                    "--host".to_string(),
+                    "127.0.0.1".to_string(),
+                    "--port".to_string(),
+                    "0".to_string(),
+                    "--context".to_string(),
+                    rust_ctx.to_string(),
+                    "--quiet".to_string(),
+                ],
+                envs: vec![(
+                    "MEOWAI_EXPERT_CACHE_MIB".to_string(),
+                    cache_mib.to_string(),
+                )],
+                context_size: rust_ctx,
+                cache_mib: Some(cache_mib),
+                streaming: fit.is_moe,
+                summary: format!(
+                    "Rust engine ({})",
+                    if fit.is_moe {
+                        "MoE expert cache + pread stream"
+                    } else {
+                        "resident native"
+                    }
+                ),
+            })
+        } else {
+            None
+        };
+        let attempt_count = if use_rust_engine {
+            1
+        } else {
+            stream::plan_launch(&plan_input, 1).len()
+        };
 
         let mut log = OpenOptions::new()
             .create(true)
@@ -537,13 +605,17 @@ impl Engine {
         let mut last_err: Option<anyhow::Error> = None;
 
         for idx in 0..attempt_count {
-            let port = pick_port().context("allocating llama-server port")?;
-            let specs = stream::plan_launch(&plan_input, port);
-            let mut spec = specs[idx].clone();
+            let port = pick_port().context("allocating server port")?;
+            let mut spec = if let Some(mut rs) = rust_spec.clone() {
+                rs.args[5] = port.to_string();
+                rs
+            } else {
+                stream::plan_launch(&plan_input, port)[idx].clone()
+            };
             // KV-shift prompt cache reuse: follow-up turns, regenerations and long
             // chats skip re-evaluating the unchanged prefix (prompt caching is on
             // by default in llama-server). 256 tokens is a good speed/quality point.
-            if !spec.args.iter().any(|a| a == "--cache-reuse") {
+            if !use_rust_engine && !spec.args.iter().any(|a| a == "--cache-reuse") {
                 spec.args
                     .extend(["--cache-reuse".to_string(), "256".to_string()]);
             }
@@ -551,7 +623,8 @@ impl Engine {
             // If weights + KV + overhead would not fit in currently available
             // memory, quantize KV (q8_0, or q4_0 when very tight) and turn flash
             // attention on so loading does not push macOS deep into swap.
-            if spec.mode == stream::EngineMode::Standard
+            if !use_rust_engine
+                && spec.mode == stream::EngineMode::Standard
                 && !spec.args.iter().any(|a| a == "--cache-type-k")
             {
                 let base = fit.weights_bytes.saturating_add(fit.overhead_bytes);
@@ -583,7 +656,7 @@ impl Engine {
             // Multimodal projector (`--mmproj`): only on the first attempt; if
             // llama-server rejects the projector/model pairing the retry falls
             // back to text-only so chat keeps working.
-            if idx == 0 {
+            if idx == 0 && !use_rust_engine {
                 if let Some((name, path)) = &projector {
                     spec.args.extend([
                         "--mmproj".to_string(),
@@ -605,7 +678,7 @@ impl Engine {
             //  - Resident (standard) models: prompt-lookup speculation
             //    (`ngram-simple,ngram-cache`) is free speed on code, edits and
             //    repeated text and roughly neutral on fresh prose.
-            if !spec.args.iter().any(|a| a == "--spec-type") {
+            if !use_rust_engine && !spec.args.iter().any(|a| a == "--spec-type") {
                 if spec.mode == stream::EngineMode::Stream && has_gpu {
                     if let Some((name, path)) = &draft_head {
                         let is_dflash = name.to_ascii_lowercase().contains("dflash");
@@ -657,7 +730,12 @@ impl Engine {
             let log_out = log.try_clone().context("cloning llama log handle")?;
             let log_err = log.try_clone().context("cloning llama log handle")?;
 
-            let mut cmd = Command::new(&llama);
+            let exe_path: &std::path::Path = if use_rust_engine {
+                rust_bin.as_deref().unwrap_or(&llama)
+            } else {
+                &llama
+            };
+            let mut cmd = Command::new(exe_path);
             cmd.args(&spec.args);
             for (key, value) in &spec.envs {
                 cmd.env(key, value);
@@ -695,7 +773,7 @@ impl Engine {
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(e) => {
-                    last_err = Some(anyhow!("spawning {}: {e}", llama.display()));
+                    last_err = Some(anyhow!("spawning {}: {e}", exe_path.display()));
                     continue;
                 }
             };
@@ -921,6 +999,53 @@ fn log_tail(path: &std::path::Path) -> String {
 /// Stable API model id helper (for docs/tests).
 pub fn model_id_for(repo: &str) -> String {
     stable_id("mdl_", repo)
+}
+
+/// Opt-in native Rust engine selection: MEOWAI_ENGINE=rust (or meow-engine/on/1).
+fn env_rust_engine() -> bool {
+    match std::env::var("MEOWAI_ENGINE") {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "rust" | "meow-engine" | "native" | "1" | "on" | "true" | "yes"
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Locate the native `meow-engine` binary: explicit override, sibling of the
+/// daemon executable, MeowAI bin dir, Cargo target dirs, or PATH.
+fn resolve_meow_engine(config: &Config) -> Option<std::path::PathBuf> {
+    let exe = if cfg!(windows) {
+        "meow-engine.exe"
+    } else {
+        "meow-engine"
+    };
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("MEOWAI_ENGINE_BIN") {
+        if !p.trim().is_empty() {
+            candidates.push(std::path::PathBuf::from(p));
+        }
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            candidates.push(dir.join(exe));
+            if let Some(ws) = dir.parent().and_then(|p| p.parent()) {
+                candidates.push(ws.join("target").join("release").join(exe));
+                candidates.push(ws.join("target").join("debug").join(exe));
+            }
+        }
+    }
+    candidates.push(config.bin_dir().join(exe));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("target").join("release").join(exe));
+        candidates.push(cwd.join("target").join("debug").join(exe));
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join(exe));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 /// Read an optional numeric tuning environment variable (e.g. MEOWAI_STREAM_MIB).

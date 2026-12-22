@@ -1,19 +1,24 @@
 //! GGML quantized block formats used by MeowAI models.
 //!
-//! The first Rust engine milestone supports the formats present in current
-//! Qwen3.5 GGUFs: F32, F16, Q4_K, Q6_K (plus Q4_0/Q8_0 for tooling).
+//! Supports Qwen3.5 (F32/F16/Q4_K/Q6_K) and Qwen4 (BF16/Q2_K/IQ2_XXS/IQ4_NL).
 
 use anyhow::{bail, Result};
+use crate::quant_tables::{IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
+#[allow(non_camel_case_types)]
 pub enum GgmlType {
     F32 = 0,
     F16 = 1,
     Q4_0 = 2,
     Q8_0 = 8,
+    Q2_K = 10,
     Q4_K = 12,
     Q6_K = 14,
+    IQ2_XXS = 16,
+    IQ4_NL = 20,
+    BF16 = 30,
 }
 
 impl GgmlType {
@@ -23,28 +28,35 @@ impl GgmlType {
             1 => Self::F16,
             2 => Self::Q4_0,
             8 => Self::Q8_0,
+            10 => Self::Q2_K,
             12 => Self::Q4_K,
             14 => Self::Q6_K,
+            16 => Self::IQ2_XXS,
+            20 => Self::IQ4_NL,
+            30 => Self::BF16,
             other => bail!("unsupported ggml tensor type {other}"),
         })
     }
 
     pub const fn block_elems(self) -> usize {
         match self {
-            Self::F32 | Self::F16 => 1,
-            Self::Q4_0 | Self::Q8_0 => 32,
-            Self::Q4_K | Self::Q6_K => 256,
+            Self::F32 | Self::F16 | Self::BF16 => 1,
+            Self::Q4_0 | Self::Q8_0 | Self::IQ4_NL => 32,
+            Self::Q2_K | Self::Q4_K | Self::Q6_K | Self::IQ2_XXS => 256,
         }
     }
 
     pub const fn block_bytes(self) -> usize {
         match self {
             Self::F32 => 4,
-            Self::F16 => 2,
+            Self::F16 | Self::BF16 => 2,
             Self::Q4_0 => 18,
             Self::Q8_0 => 34,
+            Self::Q2_K => 84,
             Self::Q4_K => 144,
             Self::Q6_K => 210,
+            Self::IQ2_XXS => 66,
+            Self::IQ4_NL => 18,
         }
     }
 
@@ -65,9 +77,92 @@ impl GgmlType {
             Self::F16 => "F16",
             Self::Q4_0 => "Q4_0",
             Self::Q8_0 => "Q8_0",
+            Self::Q2_K => "Q2_K",
             Self::Q4_K => "Q4_K",
             Self::Q6_K => "Q6_K",
+            Self::IQ2_XXS => "IQ2_XXS",
+            Self::IQ4_NL => "IQ4_NL",
+            Self::BF16 => "BF16",
         }
+    }
+}
+
+#[inline]
+fn rd_bf16(b: &[u8], off: usize) -> f32 {
+    f32::from_bits((u16::from_le_bytes([b[off], b[off + 1]]) as u32) << 16)
+}
+
+#[inline]
+fn rd_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+pub fn dequant_q2_k_block(b: &[u8], out: &mut [f32]) {
+    debug_assert!(b.len() >= 84 && out.len() >= 256);
+    // block_q2_K layout: scales[16], qs[64], d, dmin (fields reordered
+    // ahead of the two f16 scale words in ggml-common.h).
+    let scales = &b[0..16];
+    let qs = &b[16..80];
+    let d = rd_f16(b, 80);
+    let dmin = rd_f16(b, 82);
+    let mut o = 0usize;
+    let mut is = 0usize;
+    let mut qoff = 0usize;
+    for _ in 0..2 {
+        let mut shift = 0u32;
+        for _ in 0..4 {
+            let sc = scales[is];
+            is += 1;
+            let dl = d * (sc & 0x0f) as f32;
+            let ml = dmin * (sc >> 4) as f32;
+            for l in 0..16 {
+                out[o + l] = dl * ((qs[qoff + l] >> shift) & 3) as f32 - ml;
+            }
+            o += 16;
+            let sc = scales[is];
+            is += 1;
+            let dl = d * (sc & 0x0f) as f32;
+            let ml = dmin * (sc >> 4) as f32;
+            for l in 0..16 {
+                out[o + l] = dl * ((qs[qoff + 16 + l] >> shift) & 3) as f32 - ml;
+            }
+            o += 16;
+            shift += 2;
+        }
+        qoff += 32;
+    }
+}
+
+pub fn dequant_iq2_xxs_block(b: &[u8], out: &mut [f32]) {
+    debug_assert!(b.len() >= 66 && out.len() >= 256);
+    let d = rd_f16(b, 0);
+    let mut o = 0usize;
+    for ib32 in 0..8 {
+        // qs is uint16_t[QK_K/8]: each 32-value group consumes 8 bytes.
+        let base = 2 + 8 * ib32;
+        let aux0 = rd_u32(b, base);
+        let aux1 = rd_u32(b, base + 4);
+        let aux8 = aux0.to_le_bytes();
+        let db = d * (0.5 + (aux1 >> 28) as f32) * 0.25;
+        for l in 0..4 {
+            let grid = IQ2XXS_GRID[aux8[l] as usize].to_le_bytes();
+            let signs = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize];
+            for j in 0..8 {
+                let v = db * grid[j] as f32;
+                out[o + j] = if signs & (1 << j) != 0 { -v } else { v };
+            }
+            o += 8;
+        }
+    }
+}
+
+pub fn dequant_iq4_nl_block(b: &[u8], out: &mut [f32]) {
+    debug_assert!(b.len() >= 18 && out.len() >= 32);
+    let d = rd_f16(b, 0);
+    for j in 0..16 {
+        let q = b[2 + j];
+        out[j] = d * KVALUES_IQ4NL[(q & 0x0f) as usize] as f32;
+        out[j + 16] = d * KVALUES_IQ4NL[(q >> 4) as usize] as f32;
     }
 }
 
@@ -185,6 +280,41 @@ pub fn dequant_row(ty: GgmlType, bytes: &[u8], out: &mut [f32]) -> Result<()> {
                 *o = rd_f16(bytes, i * 2);
             }
         }
+        GgmlType::BF16 => {
+            if bytes.len() < n * 2 {
+                bail!("BF16 bytes too short");
+            }
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = rd_bf16(bytes, i * 2);
+            }
+        }
+        GgmlType::Q2_K => {
+            let nb = n / 256;
+            if bytes.len() < nb * 84 {
+                bail!("Q2_K bytes too short");
+            }
+            for b in 0..nb {
+                dequant_q2_k_block(&bytes[b * 84..b * 84 + 84], &mut out[b * 256..b * 256 + 256]);
+            }
+        }
+        GgmlType::IQ2_XXS => {
+            let nb = n / 256;
+            if bytes.len() < nb * 66 {
+                bail!("IQ2_XXS bytes too short");
+            }
+            for b in 0..nb {
+                dequant_iq2_xxs_block(&bytes[b * 66..b * 66 + 66], &mut out[b * 256..b * 256 + 256]);
+            }
+        }
+        GgmlType::IQ4_NL => {
+            let nb = n / 32;
+            if bytes.len() < nb * 18 {
+                bail!("IQ4_NL bytes too short");
+            }
+            for b in 0..nb {
+                dequant_iq4_nl_block(&bytes[b * 18..b * 18 + 18], &mut out[b * 32..b * 32 + 32]);
+            }
+        }
         GgmlType::Q4_0 => {
             let nb = n / 32;
             if bytes.len() < nb * 18 {
@@ -255,6 +385,15 @@ pub fn dot_row(ty: GgmlType, bytes: &[u8], x: &[f32]) -> Result<f32> {
                 GgmlType::Q6_K if n % 256 == 0 => {
                     return Ok(unsafe { neon::dot_q6_k_row(bytes, x) });
                 }
+                GgmlType::IQ2_XXS if n % 256 == 0 && q8k_enabled() => {
+                    return Ok(unsafe { neon::dot_iq2_xxs_q8a_row(bytes, &quantize_q8a_row(x)) });
+                }
+                GgmlType::Q2_K if n % 256 == 0 && q8k_enabled() => {
+                    return Ok(unsafe { neon::dot_q2_k_q8a_row(bytes, &quantize_q8a_row(x)) });
+                }
+                GgmlType::BF16 => {
+                    return Ok(unsafe { neon::dot_bf16_row(bytes, x) });
+                }
                 _ => {}
             }
         }
@@ -275,7 +414,20 @@ pub fn dot_row(ty: GgmlType, bytes: &[u8], x: &[f32]) -> Result<f32> {
             }
             Ok(acc)
         }
-        GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q6_K => {
+        GgmlType::BF16 => {
+            let mut acc = 0.0f32;
+            for i in 0..n {
+                acc += rd_bf16(bytes, i * 2) * x[i];
+            }
+            Ok(acc)
+        }
+        GgmlType::Q4_0
+        | GgmlType::Q8_0
+        | GgmlType::Q2_K
+        | GgmlType::Q4_K
+        | GgmlType::Q6_K
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ4_NL => {
             let nb = n / ty.block_elems();
             let mut tmp = [0.0f32; 256];
             let mut acc = 0.0f32;
@@ -285,6 +437,9 @@ pub fn dot_row(ty: GgmlType, bytes: &[u8], x: &[f32]) -> Result<f32> {
                 match ty {
                     GgmlType::Q4_K => dequant_q4_k_block(bb, &mut tmp[..256]),
                     GgmlType::Q6_K => dequant_q6_k_block(bb, &mut tmp[..256]),
+                    GgmlType::Q2_K => dequant_q2_k_block(bb, &mut tmp[..256]),
+                    GgmlType::IQ2_XXS => dequant_iq2_xxs_block(bb, &mut tmp[..256]),
+                    GgmlType::IQ4_NL => dequant_iq4_nl_block(bb, &mut tmp[..32]),
                     _ => dequant_row(ty, bb, &mut tmp[..be])?,
                 }
                 let xs = &x[b * be..(b + 1) * be];
@@ -374,6 +529,8 @@ pub fn dot_row_q8a(ty: GgmlType, bytes: &[u8], xq: &[Q8A]) -> f32 {
                 match ty {
                     GgmlType::Q4_K => neon::dot_q4_k_q8a_row(bytes, xq),
                     GgmlType::Q6_K => neon::dot_q6_k_q8a_row(bytes, xq),
+                    GgmlType::IQ2_XXS => neon::dot_iq2_xxs_q8a_row(bytes, xq),
+                    GgmlType::Q2_K => neon::dot_q2_k_q8a_row(bytes, xq),
                     _ => 0.0,
                 }
             };
@@ -649,6 +806,161 @@ mod neon {
         }
         total
     }
+    /// Signed IQ2_XXS grid bytes indexed by `(sign_mask << 8) | grid_idx`.
+    /// Each entry packs 8 signed bytes; precomputing all 128×256 combinations
+    /// removes 32 scalar sign operations from every 32-value group.
+    fn signed_iq2_grid_table() -> &'static Vec<u64> {
+        use std::sync::OnceLock;
+        use crate::quant_tables::IQ2XXS_GRID;
+        static TABLE: OnceLock<Vec<u64>> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            // KSIGNS_IQ2XS holds full 8-bit sign masks (0..=255).
+            let mut t = vec![0u64; 256 * 256];
+            for s in 0..256usize {
+                for g in 0..256usize {
+                    let grid = IQ2XXS_GRID[g].to_le_bytes();
+                    let mut b = [0u8; 8];
+                    for j in 0..8 {
+                        let v = grid[j] as i8;
+                        b[j] = if s & (1 << j) != 0 { v.wrapping_neg() as u8 } else { v as u8 };
+                    }
+                    t[(s << 8) | g] = u64::from_le_bytes(b);
+                }
+            }
+            t
+        })
+    }
+
+    /// Fused IQ2_XXS × Q8A (per-32 int8 groups) row dot using vdotq_s32.
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_iq2_xxs_q8a_row(bytes: &[u8], xq: &[Q8A]) -> f32 {
+        use crate::quant_tables::KSIGNS_IQ2XS;
+        let nb = xq.len();
+        let table = signed_iq2_grid_table();
+        let mut total = 0.0f32;
+        for b in 0..nb {
+            let blk = bytes.as_ptr().add(b * 66);
+            let d = f16_to_f32(u16::from_le_bytes([*blk, *blk.add(1)]));
+            let xb = &xq[b];
+            let mut block_total = 0.0f32;
+            for g in 0..8 {
+                let base = 2 + 8 * g;
+                let aux0 = u32::from_le_bytes([
+                    *blk.add(base),
+                    *blk.add(base + 1),
+                    *blk.add(base + 2),
+                    *blk.add(base + 3),
+                ]);
+                let aux1 = u32::from_le_bytes([
+                    *blk.add(base + 4),
+                    *blk.add(base + 5),
+                    *blk.add(base + 6),
+                    *blk.add(base + 7),
+                ]);
+                let db = d * (0.5 + ((aux1 >> 28) as f32)) * 0.25;
+                let a = aux0.to_le_bytes();
+                let mut qw = [0u64; 4];
+                for l in 0..4 {
+                    let s = KSIGNS_IQ2XS[((aux1 >> (7 * l)) & 127) as usize] as usize;
+                    qw[l] = *table.get_unchecked((s << 8) | a[l] as usize);
+                }
+                let gb = qw.as_ptr() as *const i8;
+                let g0 = vld1q_s8(gb);
+                let g1 = vld1q_s8(gb.add(16));
+                let x0 = vld1q_s8(xb.qs.as_ptr().add(g * 32));
+                let x1 = vld1q_s8(xb.qs.as_ptr().add(g * 32 + 16));
+                let mut acc = vdotq_s32(vdupq_n_s32(0), g0, x0);
+                acc = vdotq_s32(acc, g1, x1);
+                let dot = vaddvq_s32(acc) as f32;
+                block_total += db * xb.d[g] * dot;
+            }
+            total += block_total;
+        }
+        total
+    }
+
+    /// Fused Q2_K × Q8A (per-32 int8 groups) row dot using vdotq_s32.
+    #[target_feature(enable = "neon,dotprod")]
+    pub unsafe fn dot_q2_k_q8a_row(bytes: &[u8], xq: &[Q8A]) -> f32 {
+        let nb = xq.len();
+        let mut total = 0.0f32;
+        let ones = vdupq_n_s8(1);
+        let mask3 = vdupq_n_u8(3);
+        for b in 0..nb {
+            let blk = bytes.as_ptr().add(b * 84);
+            let scales = blk;
+            let qs = blk.add(16);
+            let d = f16_to_f32(u16::from_le_bytes([*blk.add(80), *blk.add(81)]));
+            let dmin = f16_to_f32(u16::from_le_bytes([*blk.add(82), *blk.add(83)]));
+            let xb = &xq[b];
+            let mut block_total = 0.0f32;
+            for g in 0..8 {
+                let half = g / 4;
+                let shift = 2 * (g % 4);
+                let qoff = half * 32;
+                let sc0 = *scales.add(2 * g);
+                let sc1 = *scales.add(2 * g + 1);
+                let dl0 = d * (sc0 & 0x0f) as f32;
+                let ml0 = dmin * (sc0 >> 4) as f32;
+                let dl1 = d * (sc1 & 0x0f) as f32;
+                let ml1 = dmin * (sc1 >> 4) as f32;
+                let raw0 = vld1q_u8(qs.add(qoff));
+                let raw1 = vld1q_u8(qs.add(qoff + 16));
+                let q0v = match shift {
+                    0 => vandq_u8(raw0, mask3),
+                    2 => vandq_u8(vshrq_n_u8::<2>(raw0), mask3),
+                    4 => vandq_u8(vshrq_n_u8::<4>(raw0), mask3),
+                    _ => vandq_u8(vshrq_n_u8::<6>(raw0), mask3),
+                };
+                let q1v = match shift {
+                    0 => vandq_u8(raw1, mask3),
+                    2 => vandq_u8(vshrq_n_u8::<2>(raw1), mask3),
+                    4 => vandq_u8(vshrq_n_u8::<4>(raw1), mask3),
+                    _ => vandq_u8(vshrq_n_u8::<6>(raw1), mask3),
+                };
+                let q0s = vreinterpretq_s8_u8(q0v);
+                let q1s = vreinterpretq_s8_u8(q1v);
+                let x0 = vld1q_s8(xb.qs.as_ptr().add(g * 32));
+                let x1 = vld1q_s8(xb.qs.as_ptr().add(g * 32 + 16));
+                let dot0 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), q0s, x0)) as f32;
+                let dot1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), q1s, x1)) as f32;
+                let sum0 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), ones, x0)) as f32;
+                let sum1 = vaddvq_s32(vdotq_s32(vdupq_n_s32(0), ones, x1)) as f32;
+                let contribution =
+                    dl0 * dot0 - ml0 * sum0 + dl1 * dot1 - ml1 * sum1;
+                block_total += xb.d[g] * contribution;
+            }
+            total += block_total;
+        }
+        total as f32
+    }
+
+    /// BF16 row dot with f32 activations via NEON widening.
+    #[target_feature(enable = "neon")]
+    pub unsafe fn dot_bf16_row(bytes: &[u8], x: &[f32]) -> f32 {
+        let n = x.len();
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let bp = bytes.as_ptr() as *const u16;
+        let xp = x.as_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let b = vld1q_u16(bp.add(i));
+            let lo = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(b))));
+            let hi = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_high_u16(b)));
+            acc0 = vfmaq_f32(acc0, lo, vld1q_f32(xp.add(i)));
+            acc1 = vfmaq_f32(acc1, hi, vld1q_f32(xp.add(i + 4)));
+            i += 8;
+        }
+        let mut total = hsum(vaddq_f32(acc0, acc1));
+        while i < n {
+            let bits = u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]) as u32;
+            total += f32::from_bits(bits << 16) * x[i];
+            i += 1;
+        }
+        total
+    }
+
 }
 
 #[cfg(test)]
