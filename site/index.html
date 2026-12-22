@@ -54,7 +54,7 @@
   <section class="hero">
     <div class="wrap hero-grid">
       <div class="hero-copy">
-        <div class="eyebrow"><span class="dot"></span> MIT licensed · v0.12.0 · macOS Apple Silicon</div>
+        <div class="eyebrow"><span class="dot"></span> MIT licensed · v0.13.0 · macOS Apple Silicon</div>
         <h1>Run <span class="grad">35B frontier MoE models</span> on a 16 GB laptop.</h1>
         <p class="lede">MeowAI is an open-source local inference studio: a fast Rust daemon, a <strong>Stream Engine</strong> that streams sparse-MoE experts straight from SSD, a one-click Hugging Face GGUF hub with resumable downloads, agent tools, and an OpenAI-compatible API — all inside <strong>one accountable folder</strong>.</p>
         <div class="cta-row">
@@ -142,8 +142,8 @@
         <article class="card">
           <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v4M8 23h8"/></svg></div>
           <h3>Voice in &amp; out — read aloud + dictation</h3>
-          <p>Every reply can be <strong>read aloud</strong> with any macOS system voice (183+ voices, speed slider, auto-read). The mic pill turns speech into chat text with live browser dictation in 12 languages — or records and transcribes locally via whisper-cli when installed. Every chat knob is exposed: top-p, top-k, repeat penalty, seed, vision, agent tools, thinking, voice and language.</p>
-          <p class="tag">183+ system voices · Read aloud &amp; auto-read · Dictate pill with offline whisper fallback · All sampling options</p>
+          <p>Every reply can be <strong>read aloud</strong> with any macOS system voice (183+ voices, speed slider, auto-read) — speech now <strong>streams as it synthesizes</strong>, so a long reply starts playing in about a second instead of waiting for the whole WAV. The mic pill turns speech into chat text with live browser dictation in 12 languages — or records and transcribes locally via whisper-cli when installed. Every chat knob is exposed: top-p, top-k, repeat penalty, seed, vision, agent tools, thinking, voice and language.</p>
+          <p class="tag">Streaming read-aloud (first audio ~1.3 s) · 183+ system voices · Auto-read · Dictate pill with offline whisper fallback · All sampling options</p>
         </article>
         <article class="card">
           <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></div>
@@ -167,8 +167,8 @@
         <article class="card">
           <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18v3h3l6.3-6.3a4 4 0 0 0 5.4-5.4l-2.8 2.8-2.2-2.2 2.8-2.8z"/></svg></div>
           <h3>Agent tools, skills &amp; MCP</h3>
-          <p>Chat can use tools mid-conversation: fast keyless multi-provider web search (DuckDuckGo POST for general web, Google News RSS for news, Bing direct sources, optional TinyFish / SearXNG), streaming page fetch, a real headless Chrome, read/list/write files inside your home folder, opt-in shell, and any stdio MCP server. Everything is a declarative extension stored in the ledger — toggle, edit or remove it any time.</p>
-          <p class="tag">5-round agent loop with forced final answer · auto-retry on engine drop · active-request-safe unload · duplicate-call guard · inline tool step cards</p>
+          <p>Chat can use tools mid-conversation: fast keyless multi-provider web search (DuckDuckGo POST for general web, Google News RSS world + top-stories feeds for news — up to 100 compact results per search — Bing direct sources, optional TinyFish / SearXNG), streaming page fetch, a real headless Chrome, read/list/write files inside your home folder, opt-in shell, and any stdio MCP server. Everything is a declarative extension stored in the ledger — toggle, edit or remove it any time.</p>
+          <p class="tag">5-round agent loop with forced final answer · real 100-headline news lists · auto-retry on engine drop · active-request-safe unload · duplicate-call guard · inline tool step cards</p>
         </article>
         <article class="card">
           <div class="ico"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.78 7.78 5.5 5.5 0 0 1 7.78-7.78zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3"/></svg></div>
@@ -312,7 +312,7 @@
           <p class="muted">macOS 14 or newer, arm64 (M1–M4+). ~250 MB free for the app; model sizes vary.</p>
           <a class="btn primary" href="https://github.com/ozrite/meowai/releases/latest/download/MeowAI_aarch64.dmg">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
-            <span>MeowAI_aarch64.dmg <small>v0.12.0 · 42 MB</small></span>
+            <span>MeowAI_aarch64.dmg <small>v0.13.0 · 42 MB</small></span>
           </a>
           <p class="fine">Checksums: <a href="https://github.com/ozrite/meowai/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a> · <a href="https://github.com/ozrite/meowai/releases">all releases</a></p>
           <div class="note">

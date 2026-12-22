@@ -2,6 +2,21 @@
 
 All notable changes to MeowAI are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.13.0] — 2026-12-22
+
+The “starts speaking in a second, lists all 100” release: streaming text-to-speech and real large news lists.
+
+### Added
+- **Streaming read-aloud** (`POST /api/voice/stream`): the daemon runs macOS `say` to a temp WAV, detects the WAV `data` offset (handles `FLLR` padding), and streams PCM chunks as the file grows; the child is killed and temp files cleaned on completion, cancel or disconnect. Chat decodes Int16 chunks and schedules them gaplessly through Web Audio. First audio for a 1260-char reply arrived at **1.66 s** (previously **12.94 s** before any sound). `GET /api/voice/voices` now reports `speakChars: 20000`; `/api/voice/speak` stays for complete-WAV callers; browser `speechSynthesis` remains the fallback.
+- **True 100-item news lists**: `web_search` accepts `maxResults` up to **100**; broad news asks merge Google News **WORLD + top-stories** RSS feeds in parallel (specific asks use `search?q=… when:2d`). Google News items are compact `{title, source?, via:"google_news"}` (redirect URLs/snippets omitted) so 100 items fit in ~14 KB. Agent mode raises the reply budget to at least 6144 tokens, truncates tool output at 40 000 chars, and the agent prompt tells the model to make one search at the requested count and list **every** returned item as `Outlet — Headline`.
+
+### Verified
+- 46 Rust tests pass; strict TS + Vite build pass.
+- API: `web_search "top world news today" maxResults=100` → **1.52 s**, provider `google_news`, **100 unique compact items** (Guardian, AP, BBC, … Al Jazeera), 14 227 chars JSON.
+- Streaming TTS: `/api/voice/stream` 200 with `x-meowai-sample-rate: 22050`, first PCM at **1.66 s**, full 1260-char reply streamed 3.52 MB PCM (79.9 s audio) in 12.94 s.
+- **Browser E2E — user’s exact prompt** (“so whats going on today, bring top 100 news from all over the world”) on 4B heretic + Agent tools On: one `web_search {"query":"top world news today","maxResults":100}` 1.4 s → categorized list with **99 `Outlet — Headline` lines** (2550 out @ 25.7 tok/s, 1m54s, no console errors, Send restored).
+- Read aloud click on that 9000-char reply: `/api/voice/stream` 200 headers at **1.31 s**, `speechSynthesis.speaking === false` (custom Web Audio path active), Stop/Read aloud toggle works, 0 console errors.
+
 ## [0.12.0] — 2026-12-22
 
 The "never cut off a reply" release: reliable keyless search + active-request-safe engine lifecycle + automatic reconnect.

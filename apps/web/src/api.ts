@@ -59,6 +59,66 @@ export async function speakWav(text: string, voice?: string, rate?: number): Pro
   return await res.blob();
 }
 
+/**
+ * Stream speech from the local daemon as raw PCM (LEI16, mono, 22050 Hz) while
+ * `say` is still synthesising, so playback starts in under a second.
+ */
+export async function streamSpeech(
+  text: string,
+  voice: string | undefined,
+  rate: number | undefined,
+  signal: AbortSignal,
+  onPcm: (pcm: Int16Array, sampleRate: number) => void,
+): Promise<void> {
+  const token = getKey();
+  let res: Response;
+  try {
+    res = await fetch(`${apiBase()}/api/voice/stream`, {
+      method: 'POST',
+      signal,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ text, ...(voice ? { voice } : {}), ...(rate ? { rate } : {}) }),
+    });
+  } catch (e) {
+    if (signal.aborted) throw e;
+    throw new NetworkDropError('Could not reach the local engine for speech.');
+  }
+  if (!res.ok) throw new ApiError(res.status, await extractError(res));
+  const sampleRate = Number(res.headers.get('x-meowai-sample-rate')) || 22050;
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error('Streaming speech is not supported in this browser.');
+  let leftover: Uint8Array | null = null;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.length === 0) continue;
+      let buf: Uint8Array;
+      if (leftover) {
+        buf = new Uint8Array(leftover.length + value.length);
+        buf.set(leftover);
+        buf.set(value, leftover.length);
+        leftover = null;
+      } else {
+        buf = value;
+      }
+      const evenLen = buf.length & ~1;
+      if (evenLen < buf.length) leftover = buf.slice(evenLen);
+      if (evenLen >= 2) {
+        const ab = new ArrayBuffer(evenLen);
+        new Uint8Array(ab).set(buf.subarray(0, evenLen));
+        onPcm(new Int16Array(ab), sampleRate);
+      }
+    }
+  } catch (e) {
+    if (signal.aborted) throw e;
+    throw new NetworkDropError('The speech stream was interrupted.');
+  }
+}
+
 export function setKey(token: string | null) {
   if (token) localStorage.setItem(KEY_STORAGE, token);
   else localStorage.removeItem(KEY_STORAGE);

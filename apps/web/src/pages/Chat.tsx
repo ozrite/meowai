@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, NetworkDropError, speakWav, streamChat } from "../api";
+import { api, NetworkDropError, streamChat, streamSpeech } from "../api";
 import { pageConversation } from "../contextPager";
 import type { AppCtx } from "../App";
 import { CatLogo, Icon } from "../components/Icons";
@@ -35,7 +35,7 @@ function plainForSpeech(raw: string): string {
     .replace(/[*_>#~|]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, 4000);
+    .slice(0, 14000);
 }
 
 const MODEL_KEY = "meowai.selectedModel";
@@ -305,7 +305,7 @@ const AGENT_SYSTEM = [
   "You can call the provided tools whenever they help: web_search, web_fetch and browser for anything on the internet; read_file, list_dir, write_file and run_command for local files in the user's home folder; and any connected MCP tools.",
   "Work efficiently: you get at most 5 tool rounds for this reply. Start with ONE web_search (or one clear tool call). Use web_fetch only on specific result URLs that look relevant — never fetch news homepages or search pages just to browse, and fetch at most 2–3 pages total. Never call the same tool with the same arguments twice.",
   "As soon as you have enough information, STOP calling tools and write the user a clear final answer grounded in the tool results (mention sources briefly).",
-  "If the user asks for more items than you can list (for example \"top 100 news\"), do not loop: give the best items that fit in one concise reply (group or bullet them), cite sources, and add one short line that the list is capped — never repeat searches just to reach the number.",
+  "For list requests (for example \"top 100 news\"), call web_search ONCE with maxResults set to the requested count (up to 100) and a broad query like \"top world news today\"; then list ALL items the tool returned, compactly, one per line as \"Outlet — Headline\" with no descriptions. Only add a one-line note if fewer than requested came back (say how many were available) — never stop after a handful and never repeat searches to pad the list.",
   "Use valid JSON arguments for every tool call. Never invent tool output. If a tool fails, say briefly what failed, try one sensible alternative at most, then answer with what you have. Keep answers concise.",
 ].join(" ");
 
@@ -409,6 +409,9 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   /** Monotonic id for the active dictation session; stale callbacks are ignored. */
   const dictSessionRef = useRef(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  /** Active streaming-TTS abort controller + Web Audio context (closed on stop). */
+  const speechAbortRef = useRef<AbortController | null>(null);
+  const speechCtxRef = useRef<AudioContext | null>(null);
   const speechIdRef = useRef<string | null>(null);
   const speakNowRef = useRef<((text: string, id: string) => Promise<void>) | null>(null);
   /** `<model>:<requested ctx>:<actual ctx>` last applied — prevents reload loops when the engine clamps a context. */
@@ -660,6 +663,18 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
         /* ignore */
       }
       try {
+        speechAbortRef.current?.abort();
+      } catch {
+        /* ignore */
+      }
+      speechAbortRef.current = null;
+      try {
+        void speechCtxRef.current?.close();
+      } catch {
+        /* ignore */
+      }
+      speechCtxRef.current = null;
+      try {
         window.speechSynthesis?.cancel();
       } catch {
         /* ignore */
@@ -861,7 +876,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
               onDone: () => undefined,
             },
             {
-              maxTokens: cfg.maxTokens,
+              maxTokens: agentOn ? Math.max(cfg.maxTokens, 6144) : cfg.maxTokens,
               temperature: cfg.temperature,
               topP: cfg.topP,
               topK: cfg.topK,
@@ -993,7 +1008,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
               if (errMsg) tc.error = errMsg;
               executed++;
             }
-            const toolContent = outputJson.length > 13000 ? `${outputJson.slice(0, 13000)}… [truncated]` : outputJson;
+            const toolContent = outputJson.length > 40000 ? `${outputJson.slice(0, 40000)}… [truncated]` : outputJson;
             toolTranscript.push({ role: "tool", tool_call_id: tc.id, content: toolContent });
             patchMessage(sid, assistantId, (m) => ({ ...m, ...snapshot(true) }), { persist: true });
           }
@@ -1041,7 +1056,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                 onDone: () => undefined,
               },
               {
-                maxTokens: cfg.maxTokens,
+                maxTokens: agentOn ? Math.max(cfg.maxTokens, 6144) : cfg.maxTokens,
                 temperature: cfg.temperature,
                 topP: cfg.topP,
                 topK: cfg.topK,
@@ -1502,6 +1517,18 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   };
 
   const stopSpeaking = useCallback(() => {
+    try {
+      speechAbortRef.current?.abort();
+    } catch {
+      /* ignore */
+    }
+    speechAbortRef.current = null;
+    try {
+      void speechCtxRef.current?.close();
+    } catch {
+      /* ignore */
+    }
+    speechCtxRef.current = null;
     if (audioRef.current) {
       try {
         audioRef.current.pause();
@@ -1530,7 +1557,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
         }
         return;
       }
-      const u = new SpeechSynthesisUtterance(text.slice(0, 3000));
+      const u = new SpeechSynthesisUtterance(text.slice(0, 12000));
       u.lang = "en-US";
       u.rate = Math.min(2, Math.max(0.5, settings.voiceRate / 185));
       u.onend = () => {
@@ -1576,27 +1603,86 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
         browserSpeak(text, id);
         return;
       }
+      const ac = new AbortController();
+      speechAbortRef.current = ac;
+      const AudioCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtor) {
+        speechAbortRef.current = null;
+        browserSpeak(text, id);
+        return;
+      }
+      let audioCtx: AudioContext;
       try {
-        const blob = await speakWav(text, settings.voice || undefined, settings.voiceRate);
-        if (speechIdRef.current !== id) return;
-        const url = URL.createObjectURL(blob);
-        const a = new Audio(url);
-        audioRef.current = a;
-        const done = () => {
-          URL.revokeObjectURL(url);
+        audioCtx = new AudioCtor();
+      } catch {
+        speechAbortRef.current = null;
+        browserSpeak(text, id);
+        return;
+      }
+      speechCtxRef.current = audioCtx;
+      // Autoplay policy: resume immediately (the Read aloud click is a gesture;
+      // auto-read is allowed in the desktop webview).
+      if (audioCtx.state === "suspended") void audioCtx.resume().catch(() => undefined);
+      let nextTime = 0;
+      let sources = 0;
+      const schedule = (pcm: Int16Array, sampleRate: number) => {
+        if (pcm.length === 0) return;
+        if (speechIdRef.current !== id || speechAbortRef.current !== ac) return;
+        if (audioCtx.state === "suspended") void audioCtx.resume().catch(() => undefined);
+        const rate = sampleRate > 0 ? sampleRate : 22050;
+        const buf = audioCtx.createBuffer(1, pcm.length, rate);
+        const ch = buf.getChannelData(0);
+        for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(audioCtx.destination);
+        const now = audioCtx.currentTime;
+        // Small lead keeps consecutive chunks gapless even when synthesis is
+        // slower than realtime; playback still starts as soon as the first
+        // ~0.5 s of PCM arrives.
+        if (nextTime < now + 0.05) nextTime = now + 0.05;
+        src.start(nextTime);
+        nextTime += buf.duration;
+        sources++;
+      };
+      const finish = () => {
+        if (speechIdRef.current !== id || speechAbortRef.current !== ac) return;
+        const waitMs = Math.max(0, (nextTime - audioCtx.currentTime) * 1000 + 80);
+        window.setTimeout(() => {
+          if (speechAbortRef.current !== ac) return;
+          speechAbortRef.current = null;
+          if (speechCtxRef.current === audioCtx) speechCtxRef.current = null;
+          void audioCtx.close().catch(() => undefined);
           if (speechIdRef.current === id) {
             speechIdRef.current = null;
             setSpeakingId(null);
           }
-        };
-        a.onended = done;
-        a.onerror = () => {
-          URL.revokeObjectURL(url);
-          if (speechIdRef.current === id) browserSpeak(text, id);
-        };
-        await a.play();
+        }, waitMs);
+      };
+      try {
+        await streamSpeech(text, settings.voice || undefined, settings.voiceRate, ac.signal, schedule);
+        if (speechAbortRef.current !== ac || speechIdRef.current !== id) return;
+        if (sources > 0) {
+          finish();
+        } else {
+          // Server streamed no audio — don't leave the button stuck.
+          speechAbortRef.current = null;
+          if (speechCtxRef.current === audioCtx) speechCtxRef.current = null;
+          void audioCtx.close().catch(() => undefined);
+          browserSpeak(text, id);
+        }
       } catch {
-        if (speechIdRef.current === id) browserSpeak(text, id);
+        if (ac.signal.aborted || speechIdRef.current !== id) return;
+        if (sources > 0) {
+          finish();
+          return;
+        }
+        speechAbortRef.current = null;
+        if (speechCtxRef.current === audioCtx) speechCtxRef.current = null;
+        void audioCtx.close().catch(() => undefined);
+        browserSpeak(text, id);
       }
     },
     [browserSpeak, ctx, settings.voice, settings.voiceRate, stopSpeaking, ttsReady],

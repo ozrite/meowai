@@ -7,15 +7,16 @@ MeowAI v0.6 adds a full voice loop to Chat: **read replies aloud** and **dictate
 - **Per message:** every finished assistant reply has a **Read aloud** button in its footer; click again (**Stop**) to stop. Works on replies loaded from history too.
 - **Auto-read:** turn on **Auto-read replies** in Chat settings — each new final reply starts speaking automatically (reasoning-only or stopped replies are skipped).
 - **Voices & rate:** pick any macOS **system voice** (`say -v '?'` — typically 150–200+ including `Samantha`, `Daniel`, `Albert`, `Aman`, `Piya`, `Montse`, …) and a **Speaking rate** slider (110–280, default 185). Voices are listed as `Name · locale`.
-- **How it works:** the web UI calls `POST /api/voice/speak` on the local daemon; the daemon runs the macOS `say` voice and returns a **WAV** (`audio/wav`, PCM 16-bit mono 22.05 kHz) which is played in the chat via an `Audio` element. Nothing leaves your machine; the daemon deletes its temporary WAV immediately after responding.
+- **How it works (streaming):** the web UI calls `POST /api/voice/stream` with a `fetch` body reader; the daemon runs the macOS `say` voice to a temporary WAV, watches the growing file, and streams 16-bit mono 22.05 kHz PCM over chunked HTTP as soon as the `data` chunk exists. Chat decodes Int16 chunks and schedules them gaplessly through a Web Audio `AudioContext`, so a long reply starts in **~1.3 s** instead of after full synthesis (a 1260-char reply previously took ~13 s before the first sound). `POST /api/voice/speak` still returns a complete WAV (`audio/wav`) for API callers. Nothing leaves your machine; temp files are deleted on completion/cancel and the child `say` process is killed.
 - **Fallback:** on non-macOS daemons or if playback fails, Chat falls back to the browser's built-in `speechSynthesis` (rate scaled from your slider, default language `en-US`). The Voice box shows `System voices (say) + browser fallback` or `Browser speech synthesis`.
-- **Limits:** text is capped at **5,000 characters** per request (Chat sends the reply text up to that limit); `voice` must be 1–60 chars of letters/digits/spaces and `._-()`; `rate` is clamped to 90–300 on the server. TTS is currently macOS-only (`say`); other platforms use browser speech synthesis.
+- **Limits:** text is capped at **20,000 characters** per request (Chat sends up to 14,000 plain-text chars, browser fallback up to 12,000); `voice` must be 1–60 chars of letters/digits/spaces and `._-()`; `rate` is clamped to 90–320 on the server. TTS is currently macOS-only (`say`); other platforms use browser speech synthesis. Streaming is raw PCM with `x-meowai-sample-rate`, `x-meowai-channels`, `x-meowai-bits` headers.
 
 ### API
 
 | Method & path | Scope | Body → response |
 | --- | --- | --- |
-| `GET /api/voice/voices` | `chat` | → `{tts, voices: [{name, locale, sample}], speakChars: 5000, whisper: {installed, cli, model, hint}}` |
+| `GET /api/voice/voices` | `chat` | → `{tts, voices: [{name, locale, sample}], speakChars: 20000, whisper: {installed, cli, model, hint}}` |
+| `POST /api/voice/stream` | `chat` | `{text, voice?, rate?}` → chunked raw PCM (LEI16 mono 22050 Hz; headers `x-meowai-sample-rate`, `-channels`, `-bits`) |
 | `POST /api/voice/speak` | `chat` | `{text, voice?, rate?}` → `audio/wav` bytes (JSON error on failure) |
 | `POST /api/voice/transcribe` | `chat` | `{audio: base64, language?}` → `{text}` (or 400 with installation hint when whisper-cli is missing) |
 

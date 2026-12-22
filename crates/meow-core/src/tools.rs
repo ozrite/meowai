@@ -58,14 +58,14 @@ pub fn builtin_defs() -> Vec<BuiltinDef> {
             id: "builtin.web_search",
             name: "web_search",
             title: "Web search",
-            description: "Search the public web and return ranked titles, URLs and snippets. General queries use DuckDuckGo (POST HTML, clean direct URLs) with Bing RSS fallback; current-events/news queries use Google News RSS merged with a few on-topic Bing publisher links; optional SearXNG fallback. Uses TinyFish TinySearch when TINYFISH_API_KEY is configured. Use this for current events, prices, releases and documentation lookups — anything that needs fresh internet information.",
+            description: "Search the public web and return ranked titles, URLs and snippets. General queries use DuckDuckGo (POST HTML, clean direct URLs) with Bing RSS fallback; current-events/news queries use Google News RSS (world + top-stories feeds merged for broad asks, up to 100 items) merged with on-topic Bing publisher links; optional SearXNG fallback. Uses TinyFish TinySearch when TINYFISH_API_KEY is configured. Use this for current events, prices, releases and documentation lookups — anything that needs fresh internet information.",
             group: "Internet",
             default_enabled: true,
             parameters: || {
                 obj(
                     json!({
                         "query": { "type": "string", "description": "Search query, e.g. 'Qwen4 35B uncensored GGUF'" },
-                        "maxResults": { "type": "integer", "minimum": 1, "maximum": 25, "description": "How many results to return (default 8, max 25)" }
+                        "maxResults": { "type": "integer", "minimum": 1, "maximum": 100, "description": "How many results to return (default 8, max 100). For list asks like 'top 100 news', pass the requested count (up to 100)." }
                     }),
                     &["query"],
                 )
@@ -351,7 +351,7 @@ fn normalize_url(input: &str) -> Result<String> {
 
 // ---- web_search ---------------------------------------------------------
 
-const MAX_SEARCH_RESULTS: usize = 25;
+const MAX_SEARCH_RESULTS: usize = 100;
 
 fn html_decode(s: &str) -> String {
     let mut out = s
@@ -525,24 +525,27 @@ fn is_generic_news_query(query: &str) -> bool {
     GENERIC.iter().any(|t| l.contains(t))
 }
 
-fn google_news_feed_url(query: &str) -> String {
+fn google_news_feed_urls(query: &str) -> Vec<String> {
     if is_generic_news_query(query) {
         let l = query.to_lowercase();
         let world = ["world", "global", "international", "worldwide", "all over", "around the"]
             .iter()
             .any(|k| l.contains(k));
+        let world_url = "https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en";
+        let top_url = "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en";
+        // Merge both feeds so broad asks ("top 100 news") can fill a large list.
+        // Order puts the most relevant feed first (WORLD for world/global asks).
         if world {
-            "https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en"
-                .to_string()
+            vec![world_url.to_string(), top_url.to_string()]
         } else {
-            "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en".to_string()
+            vec![top_url.to_string(), world_url.to_string()]
         }
     } else {
         let q = format!("{} when:2d", query.trim());
-        format!(
+        vec![format!(
             "https://news.google.com/rss/search?q={}&hl=en-US&gl=US&ceid=US:en",
             urlencoding::encode(&q)
-        )
+        )]
     }
 }
 
@@ -557,7 +560,6 @@ fn parse_google_news_rss(xml: &str, max: usize) -> Vec<Value> {
     let tag_re = |name: &str| Regex::new(&format!(r"(?is)<{name}\b[^>]*>(.*?)</{name}>")).ok();
     let title_re = tag_re("title");
     let link_re = tag_re("link");
-    let date_re = tag_re("pubDate");
     let source_re = tag_re("source");
     for caps in item_re.captures_iter(xml) {
         let block = &caps[1];
@@ -577,7 +579,7 @@ fn parse_google_news_rss(xml: &str, max: usize) -> Vec<Value> {
         let source = source_re
             .as_ref()
             .and_then(|re| re.captures(block))
-            .map(|c| clean_text(&c[1], 80))
+            .map(|c| clean_text(&c[1], 60))
             .unwrap_or_default();
         // Google titles usually end with " - Publisher"; drop the redundant tail.
         let mut title = raw_title;
@@ -587,22 +589,15 @@ fn parse_google_news_rss(xml: &str, max: usize) -> Vec<Value> {
                 title.truncate(title.len() - suffix.len());
             }
         }
-        let date = date_re
-            .as_ref()
-            .and_then(|re| re.captures(block))
-            .map(|c| clean_text(&c[1], 48))
-            .unwrap_or_default();
-        let mut obj = json!({
-            "title": title.trim(),
-            "url": link,
-            "snippet": Value::Null,
-            "via": "google_news",
-        });
+        let title = title.trim();
+        if title.is_empty() {
+            continue;
+        }
+        // Keep Google News items compact: redirect URLs are not fetchable and
+        // are intentionally omitted so 100-item lists fit in the context window.
+        let mut obj = json!({ "title": title, "via": "google_news" });
         if !source.is_empty() {
             obj["source"] = Value::String(source);
-        }
-        if !date.is_empty() {
-            obj["date"] = Value::String(date);
         }
         out.push(obj);
         if out.len() >= max {
@@ -612,14 +607,9 @@ fn parse_google_news_rss(xml: &str, max: usize) -> Vec<Value> {
     out
 }
 
-async fn google_news_search(
-    client: &reqwest::Client,
-    query: &str,
-    max: usize,
-) -> Result<Vec<Value>> {
-    let url = google_news_feed_url(query);
+async fn google_news_fetch(client: &reqwest::Client, url: &str, max: usize) -> Result<Vec<Value>> {
     let resp = client
-        .get(&url)
+        .get(url)
         .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
         .timeout(search_timeout())
         .send()
@@ -631,6 +621,53 @@ async fn google_news_search(
     }
     let xml = resp.text().await.context("could not read Google News RSS")?;
     Ok(parse_google_news_rss(&xml, max))
+}
+
+async fn google_news_search(
+    client: &reqwest::Client,
+    query: &str,
+    max: usize,
+) -> Result<Vec<Value>> {
+    let urls = google_news_feed_urls(query);
+    let futs = urls
+        .iter()
+        .map(|url| google_news_fetch(client, url, max));
+    let fetched = futures_util::future::join_all(futs).await;
+    let mut out: Vec<Value> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for res in fetched {
+        match res {
+            Ok(items) => {
+                for it in items {
+                    if out.len() >= max {
+                        break;
+                    }
+                    let title = it
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_lowercase();
+                    if title.is_empty()
+                        || out.iter().any(|v| {
+                            v.get("title")
+                                .and_then(Value::as_str)
+                                .map(|t| t.trim().to_lowercase() == title)
+                                .unwrap_or(false)
+                        })
+                    {
+                        continue;
+                    }
+                    out.push(it);
+                }
+            }
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    if out.is_empty() && !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
+    Ok(out)
 }
 
 // -- provider: Bing RSS (fast, keyless, clean XML) ------------------------
@@ -931,11 +968,12 @@ fn merge_unique_results(out: &mut Vec<Value>, items: Vec<Value>, max: usize) {
     let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut seen_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
     for v in out.iter() {
-        if let Some(u) = v.get("url").and_then(Value::as_str) {
-            seen_urls.insert(u.to_lowercase());
+        let url = v.get("url").and_then(Value::as_str).unwrap_or("").to_lowercase();
+        if !url.is_empty() {
+            seen_urls.insert(url);
         }
         if let Some(t) = v.get("title").and_then(Value::as_str) {
-            seen_titles.insert(t.to_lowercase());
+            seen_titles.insert(t.trim().to_lowercase());
         }
     }
     for it in items {
@@ -943,9 +981,21 @@ fn merge_unique_results(out: &mut Vec<Value>, items: Vec<Value>, max: usize) {
             break;
         }
         let url = it.get("url").and_then(Value::as_str).unwrap_or("").to_lowercase();
-        let title = it.get("title").and_then(Value::as_str).unwrap_or("").to_lowercase();
-        if url.is_empty() || !seen_urls.insert(url) || !seen_titles.insert(title) {
+        let title = it.get("title").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+        if url.is_empty() && title.is_empty() {
             continue;
+        }
+        if !title.is_empty() && seen_titles.contains(&title) {
+            continue;
+        }
+        if !url.is_empty() && seen_urls.contains(&url) {
+            continue;
+        }
+        if !title.is_empty() {
+            seen_titles.insert(title);
+        }
+        if !url.is_empty() {
+            seen_urls.insert(url);
         }
         out.push(it);
     }
@@ -1141,7 +1191,7 @@ async fn web_search(query: &str, max: usize) -> Result<Value> {
     let mut out = json!({ "query": q, "provider": provider, "results": results });
     if provider.as_deref().map(|p| p.contains("google_news")).unwrap_or(false) {
         out["note"] = Value::String(
-            "Items with via=google_news link to news.google.com redirect pages: cite their title/source directly instead of web_fetch-ing those URLs. Use direct publisher URLs (via=null) when you need full article text.".to_string(),
+            "Items with via=google_news are headline+source pairs (redirect URLs intentionally omitted so 100-item lists stay compact). Cite title + source directly; do not web_fetch Google News links. Items with a url field are direct publisher pages you may fetch for article text.".to_string(),
         );
     }
     Ok(out)
@@ -1911,7 +1961,8 @@ mod search_tests {
         assert_eq!(r[0]["title"], "World leaders meet on trade");
         assert_eq!(r[0]["source"], "Reuters");
         assert_eq!(r[0]["via"], "google_news");
-        assert_eq!(r[0]["url"], "https://news.google.com/rss/articles/CBMiABC?oc=5");
+        assert!(r[0].get("url").is_none(), "compact items omit redirect URLs");
+        assert!(r[0].get("snippet").is_none(), "compact items omit snippets");
         assert_eq!(parse_google_news_rss(xml, 0).len(), 0);
     }
 
@@ -1924,12 +1975,16 @@ mod search_tests {
         assert!(is_generic_news_query("top 100 news from all over the world"));
         assert!(is_generic_news_query("breaking news today headlines worldwide"));
         assert!(!is_generic_news_query("latest AI release news"));
-        let world = google_news_feed_url("top world news today");
-        assert!(world.contains("/topic/WORLD?"));
-        let top = google_news_feed_url("top stories today");
-        assert!(top.ends_with("/rss?hl=en-US&gl=US&ceid=US:en"));
-        let specific = google_news_feed_url("latest AI release news");
-        assert!(specific.contains("/rss/search?q=") && specific.contains("when%3A2d"));
+        let world = google_news_feed_urls("top world news today");
+        assert_eq!(world.len(), 2, "broad asks merge WORLD + top stories");
+        assert!(world[0].contains("/topic/WORLD?"));
+        assert!(world[1].ends_with("/rss?hl=en-US&gl=US&ceid=US:en"));
+        let top = google_news_feed_urls("top stories today");
+        assert!(top[0].ends_with("/rss?hl=en-US&gl=US&ceid=US:en"));
+        assert!(top[1].contains("/topic/WORLD?"));
+        let specific = google_news_feed_urls("latest AI release news");
+        assert_eq!(specific.len(), 1);
+        assert!(specific[0].contains("/rss/search?q=") && specific[0].contains("when%3A2d"));
     }
 
     #[test]
@@ -1939,6 +1994,7 @@ mod search_tests {
             json!({"title":"A","url":"https://a.com/x","snippet":null}),
             json!({"title":"B","url":"https://b.com","snippet":null}),
             json!({"title":"C","url":"https://c.com","snippet":null}),
+            json!({"title":"Compact","via":"google_news"}),
         ];
         merge_unique_results(&mut out, items, 2);
         assert_eq!(out.len(), 2);

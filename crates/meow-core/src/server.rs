@@ -193,6 +193,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/context/graph/{id}", post(context_graph_put))
         .route("/api/voice/voices", get(voice_voices))
         .route("/api/voice/speak", post(voice_speak))
+        .route("/api/voice/stream", post(voice_stream))
         .route("/api/voice/transcribe", post(voice_transcribe))
         .route("/api/settings", get(settings_view))
         .route("/v1/models", get(openai_models))
@@ -1528,7 +1529,7 @@ async fn voice_voices(
     Ok(Json(json!({
         "tts": voice::tts_available(),
         "voices": voices,
-        "speakChars": 5000,
+        "speakChars": voice::MAX_SPEAK_CHARS,
         "whisper": voice::whisper_status(&state.config),
     })))
 }
@@ -1557,6 +1558,32 @@ async fn voice_speak(
         .header(header::CONTENT_LENGTH, bytes.len().to_string())
         .body(Body::from(bytes))
         .map_err(|e| ApiError::internal(anyhow::anyhow!("could not build audio response: {e}")))
+}
+
+/// Streaming speech: returns raw PCM (LEI16, mono, 22050 Hz) as `say`
+/// synthesises it, so playback can start in under a second instead of waiting
+/// for the whole WAV. Sample format is advertised in `x-meowai-*` headers.
+async fn voice_stream(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+    Json(req): Json<SpeakRequest>,
+) -> ApiResult<Response> {
+    require(&auth, "chat")?;
+    let rx = voice::spawn_pcm_stream(&state.config, &req.text, req.voice.as_deref(), req.rate)
+        .await
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-meowai-sample-rate", "22050")
+        .header("x-meowai-channels", "1")
+        .header("x-meowai-bits", "16")
+        .body(Body::from_stream(stream))
+        .map_err(|e| ApiError::internal(anyhow::anyhow!("could not build audio stream: {e}")))
 }
 
 #[derive(Deserialize)]
