@@ -25,6 +25,10 @@ Default base: `http://127.0.0.1:18787`. All `/api/*` and `/v1/*` requests need
 | POST | `/api/models/draft/remove` | admin | `{groupId}` → `{removed}` — remove the attached draft head (artifact + file) |
 | POST | `/api/models/projector` | `models:download` | `{groupId, filename?}` → `{filename, started}` — download/attach a multimodal `mmproj` projector for images & video frames |
 | POST | `/api/models/projector/remove` | `admin` | `{groupId}` → `{removed}` — remove the attached projector artifact and file (refused while loaded) |
+| GET | `/api/context/sessions` | `chat` | list disk-backed chat sessions → `{sessions:[{id,title,createdAt,updatedAt,messages,bytes}], dir, files, bytes}` |
+| GET | `/api/context/sessions/{id}` | `chat` | full stored chat session → `{session}` |
+| PUT | `/api/context/sessions/{id}` | `chat` | store/replace a chat session `{id?,title,createdAt,updatedAt,messages}` → `{session}` |
+| DELETE | `/api/context/sessions/{id}` | `chat` | delete a stored chat session → `{removed, id}` |
 | GET | `/api/voice/voices` | `chat` | → `{tts, voices: [{name, locale, sample}], speakChars: 5000, whisper: {installed, cli, model, hint}}` |
 | POST | `/api/voice/speak` | `chat` | `{text, voice?, rate?}` (text ≤ 5000 chars) → `audio/wav` PCM 16-bit mono 22.05 kHz (local macOS `say`; browser speechSynthesis fallback in UI) |
 | POST | `/api/voice/transcribe` | `chat` | `{audio: base64, language?}` → `{text}` — local `afconvert` + `whisper-cli`; 400 with install hint if whisper is not installed |

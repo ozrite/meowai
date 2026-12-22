@@ -5,6 +5,7 @@
 //! API-key auth, and the llama.cpp engine supervisor.
 
 pub mod config;
+pub mod context;
 pub mod db;
 pub mod engine;
 pub mod fit;

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, speakWav, streamChat } from "../api";
+import { pageConversation } from "../contextPager";
 import type { AppCtx } from "../App";
 import { CatLogo, Icon } from "../components/Icons";
 import { ConfirmDialog, FitPill, ProgressBar } from "../components/Ui";
@@ -11,6 +12,7 @@ import {
   deleteSession,
   dropFromMessage,
   getInflight,
+  hydrateFromDaemon,
   patchMessage,
   renameSession,
   setActiveSession,
@@ -241,6 +243,10 @@ interface ChatSettings {
   dictationLang: string;
   /** Requested context window in tokens; 0 = automatic (recommended by the engine). */
   contextSize: number;
+  /** Context Streaming Engine: page older turns through disk when the chat outgrows the model window. */
+  contextStreaming: boolean;
+  /** Logical conversation memory limit in tokens (full history stays on disk). */
+  memoryTokens: number;
   /** Schema version for migrating old saved defaults. */
   settingsVersion?: number;
 }
@@ -248,7 +254,7 @@ interface ChatSettings {
 const DEFAULT_SETTINGS: ChatSettings = {
   temperature: 0.7, topP: 0.95, topK: 40, repeatPenalty: 1.0, seed: -1, maxTokens: 2048, system: "",
   thinking: false, agent: true, vision: true, voice: "", voiceRate: 185, autoRead: false, dictationLang: "en-US",
-  contextSize: 0, settingsVersion: 2,
+  contextSize: 0, contextStreaming: true, memoryTokens: 1_048_576, settingsVersion: 2,
 };
 
 /** One-click system prompts, like the prompt library in LM Studio / Msty. */
@@ -284,6 +290,8 @@ function loadSettings(): ChatSettings {
       autoRead: p.autoRead === true,
       dictationLang: typeof p.dictationLang === "string" && p.dictationLang ? p.dictationLang.slice(0, 12) : "en-US",
       contextSize: typeof p.contextSize === "number" && Number.isFinite(p.contextSize) && p.contextSize >= 0 && p.contextSize <= 1_048_576 ? Math.round(p.contextSize) : 0,
+      contextStreaming: p.contextStreaming !== false,
+      memoryTokens: typeof p.memoryTokens === "number" && p.memoryTokens >= 8192 && p.memoryTokens <= 4_194_304 ? Math.round(p.memoryTokens) : 1_048_576,
       settingsVersion: 2,
     };
   } catch {
@@ -378,6 +386,11 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   const [pendingImages, setPendingImages] = useState<ChatImage[]>([]);
   const [pendingVideos, setPendingVideos] = useState<ChatVideo[]>([]);
   const [readingFiles, setReadingFiles] = useState(false);
+  // Load the full chat history from the daemon's on-disk session store.
+  useEffect(() => {
+    void hydrateFromDaemon().catch(() => undefined);
+  }, []);
+
   // Voice: system TTS voices, dictation state, and the message being read aloud.
   const [voices, setVoices] = useState<VoiceInfo[]>([]);
   const [ttsReady, setTtsReady] = useState(true);
@@ -764,6 +777,24 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             "Images and video need a vision projector. On the Model Hub page, click “Add vision” for this model (downloads its mmproj file), then send again.",
           );
         }
+        // Context Streaming Engine: keep each request inside the active model
+        // window on this machine and page older turns out of the RAM context.
+        // Nothing is deleted: the full conversation stays on disk in
+        // ~/.meowai/context and the most relevant passages are recalled.
+        const activeCtx = loadedNow?.contextSize ?? 32_768;
+        const replyReserve = Math.min(cfg.maxTokens, Math.max(256, Math.floor(activeCtx * 0.40)));
+        const promptBudget = Math.max(1024, activeCtx - replyReserve - 512);
+        const lastUserMsg = [...wire].reverse().find((m) => m.role === "user");
+        const pagerQuery = [lastUserMsg?.content ?? "", ...(lastUserMsg?.files?.map((f) => f.name) ?? [])].join(" ");
+        const pagedTurn = pageConversation({
+          messages: wire,
+          query: pagerQuery,
+          budgetTokens: promptBudget,
+          logicalLimit: cfg.memoryTokens,
+          enabled: cfg.contextStreaming,
+        });
+        const wireForModel = pagedTurn.messages;
+        const pagerStats = pagedTurn.stats;
         genStart = Date.now();
 
         for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
@@ -778,7 +809,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
 
           await streamChat(
             targetModelId,
-            wire,
+            wireForModel,
             abort.signal,
             {
               onReasoning: (t) => {
@@ -818,7 +849,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
               repeatPenalty: cfg.repeatPenalty,
               seed: cfg.seed,
               thinking: cfg.thinking,
-              system: systemPrompt || undefined,
+              system: [systemPrompt, pagedTurn.memoryNote].filter(Boolean).join("\n\n") || undefined,
               tools: toolSchemas,
               extraMessages: toolTranscript.length ? [...toolTranscript] : undefined,
             },
@@ -941,6 +972,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
               tokPerSec,
               firstTokenMs: firstTokenMs ?? undefined,
             },
+            pager: pagerStats,
           }),
           { persist: true },
         );
@@ -1829,6 +1861,9 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
     if (st?.tokPerSec) metaBits.push(`${st.tokPerSec.toFixed(1)} tok/s`);
     if (st?.durationMs) metaBits.push(formatDuration(st.durationMs / 1000));
     if (st?.firstTokenMs !== undefined) metaBits.push(`first token ${(st.firstTokenMs / 1000).toFixed(1)}s`);
+    if (m.pager && (m.pager.pagedMessages > 0 || m.pager.limited)) {
+      metaBits.push(`ctx ${m.pager.activeTokens.toLocaleString()} tok · ${m.pager.pagedMessages.toLocaleString()} paged · ${m.pager.retrievedMessages} recalled`);
+    }
 
     return (
       <div className={cx("msg assistant", pendingHere && "is-pending")} key={m.id}>
@@ -2415,6 +2450,9 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                     <option value={32768}>32,768 tokens</option>
                     <option value={65536}>65,536 tokens</option>
                     <option value={131072}>131,072 tokens</option>
+                    <option value={262144}>262,144 tokens (big RAM)</option>
+                    <option value={524288}>524,288 tokens (big RAM)</option>
+                    <option value={1048576}>1,048,576 tokens — 1M (big RAM; auto-clamped to KV budget)</option>
                   </select>
                   <span className="tiny muted">
                     Total prompt + reply room. Auto picks 32,768 on 16 GB, 65,536 on 24–48 GB and 131,072 on 48 GB+; the engine caps requests to what fits memory. Changing it reloads the model on your next message.
@@ -2603,6 +2641,44 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                     </div>
                   ) : null}
                 </div>
+                <div className="ctx-stream-box">
+                  <div className="row between">
+                    <b className="small">
+                      <Icon name="disk" size={14} /> Context streaming (disk-paged memory)
+                    </b>
+                    <span className={cx("pill", settings.contextStreaming ? "ok" : "outline")}>
+                      {settings.contextStreaming ? "On" : "Off"}
+                    </span>
+                  </div>
+                  <label className="check-row small" style={{ cursor: "pointer", marginTop: 6 }}>
+                    <input
+                      type="checkbox"
+                      checked={settings.contextStreaming}
+                      onChange={(e) => setSettings((s) => ({ ...s, contextStreaming: e.target.checked }))}
+                    />
+                    Page long conversations through disk automatically
+                  </label>
+                  <label className="field small" style={{ marginTop: 6 }}>
+                    Conversation memory limit (on disk)
+                    <select
+                      className="input sm"
+                      value={settings.memoryTokens}
+                      onChange={(e) => setSettings((s) => ({ ...s, memoryTokens: Number(e.target.value) }))}
+                      aria-label="Conversation memory limit"
+                    >
+                      <option value={128000}>128,000 tokens</option>
+                      <option value={256000}>256,000 tokens</option>
+                      <option value={512000}>512,000 tokens</option>
+                      <option value={1048576}>1,000,000 tokens (1M)</option>
+                    </select>
+                  </label>
+                  <span className="tiny muted">
+                    When a chat outgrows the active model window, older turns stay on disk in <code>~/.meowai/context</code> and
+                    each request gets the recent turns plus the most relevant recalled passages — so chats up to 1M tokens keep
+                    working without an oversized context in RAM. Bigger RAM/GPU raises the active window and speed; smaller machines
+                    simply stream from disk.
+                  </span>
+                </div>
                 <div className="tiny muted">
                   Tip: <b>Thinking</b> only affects reasoning models (Qwen3 / Qwen3.5 style). Other models ignore it. Top P / Top K /
                   Repeat penalty / Seed are sent straight to llama.cpp.
@@ -2624,6 +2700,16 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
                 · <span className="spin"><Icon name="refresh" size={11} /></span> {live.phase || "Working…"} {liveElapsed > 0 ? `${(liveElapsed / 1000).toFixed(1)}s` : ""}
               </span>
             ) : null}
+            {(() => {
+              const p = [...(active?.messages ?? [])].reverse().find((m) => m.pager)?.pager;
+              if (!p || (p.pagedMessages === 0 && !p.limited)) return null;
+              return (
+                <span className="live-note">
+                  {" "}
+                  · Context stream: {p.keptMessages.toLocaleString()} msgs ({p.activeTokens.toLocaleString()} tok active) · {p.pagedMessages.toLocaleString()} paged to disk · {p.retrievedMessages} recalled · memory {p.logicalTokens.toLocaleString()}/{p.limit.toLocaleString()} tok{p.limited ? " · limit reached" : ""}
+                </span>
+              );
+            })()}
           </div>
         </div>
       </div>

@@ -25,6 +25,7 @@ use tower_http::{
 
 use crate::{
     config::Config,
+    context,
     db::{
         now_secs, Artifact, Db, Extension as ExtensionRecord, STATUS_DOWNLOADING, STATUS_FAILED,
         STATUS_INTERRUPTED, STATUS_MISSING, STATUS_PENDING, STATUS_READY, STATUS_VERIFYING,
@@ -182,6 +183,13 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/tools", get(list_tools))
         .route("/api/tools/call", post(call_tool))
+        .route("/api/context/sessions", get(context_sessions_list))
+        .route(
+            "/api/context/sessions/{id}",
+            get(context_session_get)
+                .put(context_session_put)
+                .delete(context_session_delete),
+        )
         .route("/api/voice/voices", get(voice_voices))
         .route("/api/voice/speak", post(voice_speak))
         .route("/api/voice/transcribe", post(voice_transcribe))
@@ -1396,6 +1404,76 @@ async fn call_tool(
         Ok(result) => Ok(Json(json!({ "ok": true, "name": name, "result": result }))),
         Err(e) => Ok(Json(json!({ "ok": false, "name": name, "error": format!("{e:#}") }))),
     }
+}
+
+
+// ---- conversation context store (Context Streaming Engine archive) --------
+
+async fn context_sessions_list(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+) -> ApiResult<Json<Value>> {
+    require(&auth, "chat")?;
+    let sessions = context::list_sessions(&state.config).map_err(ApiError::internal)?;
+    let (files, bytes) = context::disk_usage(&state.config);
+    Ok(Json(json!({
+        "sessions": sessions,
+        "dir": context::sessions_dir(&state.config),
+        "files": files,
+        "bytes": bytes,
+    })))
+}
+
+async fn context_session_get(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require(&auth, "chat")?;
+    if !context::valid_session_id(&id) {
+        return Err(ApiError::bad("invalid session id"));
+    }
+    match context::get_session(&state.config, &id).map_err(ApiError::internal)? {
+        Some(session) => Ok(Json(json!({ "session": session }))),
+        None => Err(ApiError::not_found("session not found")),
+    }
+}
+
+async fn context_session_put(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> ApiResult<Json<Value>> {
+    require(&auth, "chat")?;
+    if !context::valid_session_id(&id) {
+        return Err(ApiError::bad("invalid session id"));
+    }
+    if body.len() > context::MAX_SESSION_BYTES {
+        return Err(ApiError::bad(format!(
+            "session is too large ({} MB; limit {} MB)",
+            body.len() / (1024 * 1024),
+            context::MAX_SESSION_BYTES / (1024 * 1024)
+        )));
+    }
+    let value: Value =
+        serde_json::from_slice(&body).map_err(|e| ApiError::bad(format!("invalid JSON body: {e}")))?;
+    let meta = context::put_session(&state.config, &id, &value, &body)
+        .map_err(|e| ApiError::bad(e.to_string()))?;
+    Ok(Json(json!({ "session": meta })))
+}
+
+async fn context_session_delete(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require(&auth, "chat")?;
+    if !context::valid_session_id(&id) {
+        return Err(ApiError::bad("invalid session id"));
+    }
+    let removed = context::delete_session(&state.config, &id).map_err(ApiError::internal)?;
+    Ok(Json(json!({ "removed": removed, "id": id })))
 }
 
 // ---- voice: spoken replies + dictation -----------------------------------

@@ -167,3 +167,12 @@ A local inference daemon must never outlive the app as a hidden memory hog. Meow
 4. **Graceful paths + desktop shell** — `POST /api/shutdown` (authenticated) and `SIGTERM`/`SIGINT` run `engine.unload()` before exit. The Tauri shell passes `MEOWAI_PARENT_PID=<shell pid>`; the daemon polls it every 700 ms and shuts down cleanly when the app dies. On quit the shell sends `SIGTERM`, waits up to 5 s for `meowd` to exit (it unloads the model), then escalates and finally sweeps for any leftover `llama-server` tied to the home.
 
 Verified: `kill -9 <meowd>` with Qwen4 loaded removed `llama-server` + watchdog within 1.6 s; killing the parent of `meowd` produced a clean engine.json-removed shutdown in <1 s; quitting the installed app with a model loaded left zero `llama-server`, `meowd` or app processes.
+
+## Context Streaming Engine (disk-paged chat memory)
+
+A 16 GB machine cannot hold a 1M-token KV cache, but it can hold a 1M-token *conversation*. MeowAI separates the two:
+
+- **Durable store** — `context.rs` writes each chat to `MEOWAI_HOME/context/sessions/<id>.json` (atomic temp+rename, 0600, 2 GB / 1,000-session budget, path-validated ids) and exposes `/api/context/sessions`. The web store (`chatStore.ts`) syncs two-way on boot (`hydrateFromDaemon`), debounces writes (`flushSync`, 800 ms) and demotes localStorage to a cache for chats under ~3.5 MB.
+- **Pager** — `contextPager.ts` runs per request: (1) enforce the logical memory limit (newest N tokens; default 1M); (2) if everything fits the active prompt budget (`active ctx − reply reserve − 512`), send it unchanged; (3) otherwise keep recent turns verbatim (~64% of budget), rank paged-out turns against the question + recent context (BM25-ish TF-IDF, exact-token boost, slight recency), recall the best passages up to ~30% of the budget (full turn if it is small, otherwise a window centered on the best-matching keyword), and fill leftover budget with a compact digest of the nearest paged turns. The system prompt gets the digest; the request never exceeds the window.
+- **Observability** — every assistant message stores `pager` stats (`activeTokens`, `pagedMessages`, `retrievedMessages`, `logicalTokens`, `limit`, `limited`) shown as `ctx X tok · N paged · M recalled`; the composer footer shows the live `Context stream:` line.
+- **Settings** — `contextStreaming` (default on), `memoryTokens` (default 1,048,576), context windows up to 1,048,576 tokens.

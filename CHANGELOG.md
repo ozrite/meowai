@@ -2,6 +2,19 @@
 
 All notable changes to MeowAI are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] — 2026-12-22
+
+The "Context Streaming Engine" release: chat memory is paged through disk so conversations up to **1M tokens** keep working inside any model window.
+
+### Added
+- **On-disk chat session store (`~/.meowai/context/sessions/<id>.json`).** New `context.rs` store (2 GB / 1,000 sessions budget, atomic private writes) and `/api/context/sessions` REST routes (`GET` list, `GET`/`PUT`/`DELETE /{id}`, `POST` bulk). The web store now two-way syncs with the daemon (`hydrateFromDaemon`, debounced `flushSync`); localStorage is only a fast cache for small chats.
+- **Client-side context pager (`apps/web/src/contextPager.ts`).** When a conversation outgrows the active model window: the latest turns stay verbatim (~64% of the prompt budget), older turns page to disk and the most relevant passages are recalled by a BM25-style keyword ranker (~30%), plus a compact digest of nearby turns in any remaining budget. Every request fits the active window minus a reply reserve; nothing is truncated from the saved transcript (memory limit default 1,048,576 tokens; options 128k–1M).
+- **Chat settings: "Context streaming (disk-paged memory)"** — on/off toggle and conversation memory-limit select; Context window options extended to 262,144 / 524,288 / 1,048,576 tokens (the engine clamps to what memory allows); reply tokens default 2,048. Each reply reports `ctx X tok · N paged · M recalled`, and the composer footer shows a live Context stream line.
+
+### Verified
+- E2E on a 16 GB M3 with Qwen3.5 4B heretic at an 8,192-token window: a 110-message (~20k-token) chat answered a question about a code buried in message #5 (`MANGO-77`) — 3,545 in · 19 out · 33.4 tok/s, 98 messages paged, 5 recalled, 0 console errors.
+- Pager unit run: 160 messages / 48,516 tokens vs a 13,000-token budget → 37 kept, 123 paged, 10 recalled, 12,074 active tokens. 36 Rust tests pass.
+
 ## [0.7.0] — 2026-12-21
 
 The "big context on 16 GB" release.

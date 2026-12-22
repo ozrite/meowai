@@ -469,6 +469,20 @@ export interface ChatFile {
   truncated?: boolean;
 }
 
+export interface PagerStats {
+  enabled: boolean;
+  totalMessages: number;
+  keptMessages: number;
+  pagedMessages: number;
+  retrievedMessages: number;
+  retrievedTokens: number;
+  logicalTokens: number;
+  activeTokens: number;
+  budget: number;
+  limit: number;
+  limited: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -494,6 +508,17 @@ export interface ChatMessage {
     tokPerSec?: number;
     firstTokenMs?: number;
   };
+  /** Context Streaming Engine stats for the turn that produced this reply. */
+  pager?: PagerStats;
+}
+
+export interface ContextSessionMeta {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: number;
+  bytes: number;
 }
 
 export interface ChatSession {

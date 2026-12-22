@@ -38,7 +38,7 @@ MeowAI is a complete local inference studio — think *LM Studio / Unsloth Studi
 
 Created and maintained by **[Asad Rashid (@ozrite)](https://github.com/ozrite)** · MIT licensed · no telemetry · no paywall.
 
-> **Status: v0.7.0.** Big context windows on 16 GB machines — the Stream Engine now auto-selects 32,768 tokens under 24 GB (65,536 on 24–48 GB, 131,072 on 48 GB+), with a Context window picker (Auto → 131,072), reload-on-resize, Max reply tokens 2,048 by default and context-overflow hints. Includes the full voice loop (read aloud, auto-read, dictation), every chat option (Top P, Top K, Repeat penalty, Seed, Vision, Agent tools), local documents/images/video frames with PDF & DOCX extraction and vision projectors, an orphan-proof process lifecycle, lossless speculative decoding (MTP/DFlash + n-gram boost), Stream Engine, Fit Engine, machine-aware Hub search, agent tools, MCP, OpenAI-compatible API, web UI and packaged desktop app — implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
+> **Status: v0.8.0.** The Context Streaming Engine — chat memory paged through disk so 1M-token conversations keep working inside any model window; 32K+ auto context on 16 GB machines, vision (images / video frames / `mmproj`), PDF & DOCX attachments, read-aloud TTS + dictation, orphan-proof engine lifecycle, lossless speculative decoding (MTP/DFlash n-gram), Stream Engine on autopilot, machine-aware Hub search, an OpenAI-compatible API gateway, agent tools, MCP, the web UI and the packaged desktop app — implemented and tested end-to-end on macOS (Apple Silicon, 16 GB M3). See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/roadmap.md`](docs/roadmap.md) for what's next.
 
 ---
 
@@ -89,6 +89,13 @@ When a sparse-MoE model is too large to keep resident but fits on disk, MeowAI s
 - **Boot sweep.** On startup the daemon reaps any `llama-server` recorded in a stale `run/engine.json` and any untracked process launched from its own `llama-server` binary — orphans from crashes, force-quits or older builds never linger.
 - **Verified.** `osascript -e 'quit app "MeowAI"'` with a model loaded leaves **zero** `llama-server` / `meowd` / app processes; `kill -9 <meowd>` and parent-death tests both cleaned up within 1–2 s.
 
+### 🧠 Context Streaming Engine — long chats inside any window
+
+- **Disk-backed chat memory.** Conversations live in `~/.meowai/context/sessions/<id>.json` (2 GB / 1,000-chat budget, atomic private writes) via `/api/context/sessions`; localStorage is only a small fast cache, so chats are no longer capped by the browser's ~5 MB limit.
+- **Paged prompt working set.** When a chat outgrows the active model window, each request keeps recent turns verbatim, pages older turns to disk, recalls the most relevant earlier passages with a BM25-style ranker, and adds a compact digest of nearby turns — all fitted inside the window minus the reply reserve. The saved transcript is never truncated.
+- **Tunable in Chat settings.** "Context streaming (disk-paged memory)" toggle + memory limit (default 1,048,576 tokens; 128k / 256k / 512k options) and context windows up to 1,048,576 tokens (engine clamps to memory). Each reply reports `ctx X tok · N paged · M recalled`; the footer shows a live Context stream line (active tokens, paged, recalled, memory used/limit).
+- **Verified E2E on a 16 GB M3.** A 110-message (~20k-token) chat on Qwen3.5 4B at an 8,192-token window answered a question about a code buried in message #5 (`MANGO-77`) at 33.4 tok/s — 3,545 tokens in, 98 messages paged, 5 recalled.
+
 ### 🎛 Fit Engine — know before you download
 - Uses RAM, available RAM, GPU/VRAM (NVIDIA, Apple unified, AMD/Intel), free disk, and GGUF metadata (architecture, layers, expert counts, KV-per-token).
 - Returns tier, headline, human-readable reasoning, recommended context, and disk-space need per variant.
@@ -129,6 +136,8 @@ Scopes: `chat`, `models:read`, `models:download`, `extensions`, `admin`. Keys (`
 
 ### 🎨 Studio UI
 
+- **Context streaming & memory:** context windows up to 1M tokens, on/off disk paging, 128k–1M memory limit, per-reply `paged / recalled` stats and a live Context stream footer line.
+
 - **Rich attachments in Chat:** paperclip in the composer attaches documents (text, Markdown, code, CSV/JSON, PDF, DOCX), images and videos; thumbnails and frame chips show in the composer and bubbles, and Markdown exports list them.
 React 19 + Vite + strict TypeScript, no UI framework bloat:
 - Chat with streaming markdown, collapsible *Thinking* (reasoning), tool-step cards, model loading/running animation, live token/s, per-message stats, copy, regenerate, Stop.
@@ -138,7 +147,7 @@ React 19 + Vite + strict TypeScript, no UI framework bloat:
 - Model Hub, API Keys, Extensions, Storage & Health (doctor + one-click repair + ledger), Settings.
 - **Six hand-tuned themes** (Unsloth-inspired default, Amethyst, Ocean, Jade, Ember, Sakura) × light/dark, `⌘/Ctrl + J` toggles mode.
 - Accessible: keyboard paths, focus management, labels, reduced-motion-safe animations, responsive drawer on small windows.
-- Screenshots: [Chat](site/assets/chat.jpg), [vision & media](site/assets/vision-media.jpg) · [Model Hub](site/assets/model-hub.jpg) · [Storage & Health](site/assets/storage-health.jpg) · [Settings](site/assets/settings.jpg) · [Extensions](site/assets/extensions.jpg)
+- Screenshots: [Chat](site/assets/chat.jpg), [vision & media](site/assets/vision-media.jpg), [context streaming](site/assets/context-streaming.jpg) · [Model Hub](site/assets/model-hub.jpg) · [Storage & Health](site/assets/storage-health.jpg) · [Settings](site/assets/settings.jpg) · [Extensions](site/assets/extensions.jpg)
 
 ### 🖥 Desktop app + web UI + CLI
 - **Tauri v2** shell bundles the `meowd` sidecar, web UI, and the llama.cpp runtime (`b13515`). First launch unpacks the runtime into `~/.meowai/bin/llama` (keeping the single-root rule), starts the daemon, and shows the app. No runtime installed on your machine is touched.

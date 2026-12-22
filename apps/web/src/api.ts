@@ -1,7 +1,7 @@
 import type {
   Artifact, Bootstrap, ChatFile, ChatImage, ChatMessage, DoctorReport, Extension, HubModelDetail, HubPreset,
   HubSearchResponse, Inventory, LoadedInfo, ModelGroupView, Overview, PublicKey, Settings, ToolCallResponse, ToolInfo,
-  VoiceList,
+  VoiceList, ChatSession, ContextSessionMeta,
 } from './types';
 
 const KEY_STORAGE = 'meowai.apiKey';
@@ -146,6 +146,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ groupId }),
     }),
+
+  /** Context Streaming Engine: full-fidelity chat sessions on disk in ~/.meowai/context. */
+  contextSessions: () =>
+    request<{ sessions: ContextSessionMeta[]; dir: string; files: number; bytes: number }>('/api/context/sessions'),
+  contextGet: (id: string) =>
+    request<{ session: ChatSession }>(`/api/context/sessions/${encodeURIComponent(id)}`),
+  contextPut: (id: string, session: ChatSession) =>
+    request<{ session: ContextSessionMeta }>(`/api/context/sessions/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(session),
+    }),
+  contextDelete: (id: string) =>
+    request<{ removed: boolean; id: string }>(`/api/context/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   keys: () => request<{ keys: PublicKey[]; availableScopes: string[] }>('/api/keys'),
   createKey: (name: string, scopes: string[]) =>

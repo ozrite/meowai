@@ -870,3 +870,10 @@ body { font-size: 13.5px; -webkit-font-smoothing: antialiased; }
 .voice-box { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border); display: flex; flex-direction: column; gap: 8px; }
 .chat-settings-pop { max-height: min(72vh, 620px); overflow-y: auto; }
 @media (max-width: 560px) { .sampling-grid { grid-template-columns: 1fr; } }
+
+
+/* ---- Context Streaming Engine settings box ---- */
+.ctx-stream-box { border: 1px solid var(--border); background: var(--panel-2); border-radius: 12px; padding: 10px 11px; margin: 10px 0; display: flex; flex-direction: column; gap: 2px; }
+.ctx-stream-box .check-row { display: flex; align-items: center; gap: 8px; margin: 0; }
+.ctx-stream-box input[type='checkbox'] { accent-color: var(--accent); width: 14px; height: 14px; }
+.ctx-stream-box code { font-size: 11px; }
