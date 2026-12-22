@@ -1,0 +1,10 @@
+[package]
+name = "meow-tools"
+description = "MeowAI developer tools: icon generation and asset utilities (Rust)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+png = "0.18"

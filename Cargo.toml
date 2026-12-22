@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/meow-core", "crates/meowd"]
+members = ["crates/meow-core", "crates/meowd", "crates/meow-engine", "crates/meow-tools"]
 
 [workspace.package]
 version = "0.13.0"
