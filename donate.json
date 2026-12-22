@@ -1,0 +1,45 @@
+{
+  "githubSponsors": "",
+  "buymeacoffee": "",
+  "kofi": "",
+  "patreon": "",
+  "paypal": "",
+  "wallets": [
+    {
+      "coin": "BTC",
+      "badge": "BTC",
+      "network": "Bitcoin \u00b7 native bech32 (primary)",
+      "address": "bc1qlhjngl4q2ccs8cxx6hcgp2mjx47efdhaxnwmt3"
+    },
+    {
+      "coin": "EVM",
+      "badge": "EVM",
+      "network": "Ethereum \u00b7 BNB \u00b7 Polygon \u00b7 Arbitrum \u00b7 Optimism \u00b7 Base \u00b7 Aurora",
+      "address": "0x6d49Fc067cD324315F9A9812ba88E7f839ec47A3"
+    },
+    {
+      "coin": "LTC",
+      "badge": "LTC",
+      "network": "Litecoin \u00b7 P2PKH",
+      "address": "LM7NsMfvMStskgjMFBVMQHzCC7EUZkcG1o"
+    },
+    {
+      "coin": "DOGE",
+      "badge": "DOGE",
+      "network": "Dogecoin \u00b7 P2PKH",
+      "address": "D6G9iqYpodKe87MgYqmWhDVTFLxAyzsFSj"
+    },
+    {
+      "coin": "TRON",
+      "badge": "TRON",
+      "network": "Tron / TRC-20",
+      "address": "TRz7P8GQMDs4Qhvk8ybUx28rceYA8uYnEY"
+    },
+    {
+      "coin": "SOL",
+      "badge": "SOL",
+      "network": "Solana payout",
+      "address": "gXpG5kQG6eqyo3Nb5D6mQrkD2H8VLCfQijJPZ2TtK15"
+    }
+  ]
+}
