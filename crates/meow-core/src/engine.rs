@@ -1217,7 +1217,16 @@ fn process_is_orphan(ppid: u32) -> bool {
 /// inside `models_dir` (`<home>/models`). Guard against PID reuse and against
 /// touching a different MeowAI home's processes.
 pub fn cmd_is_our_llama(cmd: &str, models_dir: &str) -> bool {
-    if !cmd.contains("llama-server") || !cmd.contains("--model ") {
+    let exe = cmd
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.rsplit('/').next())
+        .unwrap_or("");
+    let is_llama = exe == "llama-server" && cmd.contains("--model ");
+    let is_rust = exe == "meow-engine"
+        && cmd.contains(" serve ")
+        && !cmd.contains(" serve --");
+    if !is_llama && !is_rust {
         return false;
     }
     let Some(pos) = cmd.find(models_dir) else {
@@ -1245,7 +1254,13 @@ fn pid_is_our_llama(pid: u32, group_id: &str) -> bool {
     let cmd = String::from_utf8_lossy(&out.stdout);
     // Guard against PID reuse: only signal a process that is unmistakably the
     // llama-server instance launched for this exact model group.
-    cmd.contains("llama-server") && cmd.contains(group_id)
+    let exe = cmd
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.rsplit('/').next())
+        .unwrap_or("");
+    (exe == "llama-server" || (exe == "meow-engine" && cmd.contains(" serve ")))
+        && cmd.contains(group_id)
 }
 
 /// True when `pid` names a live (or not-yet-reaped) process.
@@ -1443,4 +1458,25 @@ mod tests {
         assert!(!process_alive(0));
         assert!(!process_alive(999_999_999));
     }
+    #[test]
+    fn cmd_matching_accepts_rust_engine_only_in_home() {
+        let models = "/tmp/meow-home/models";
+        assert!(cmd_is_our_llama(
+            "/x/meow-engine serve /tmp/meow-home/models/repo/q4.gguf --port 1",
+            models
+        ));
+        assert!(!cmd_is_our_llama(
+            "/x/meow-engine serve /tmp/other/models/repo/q4.gguf --port 1",
+            models
+        ));
+        assert!(!cmd_is_our_llama(
+            "/bin/sh -c meow-engine serve /tmp/meow-home/models/repo/q4.gguf",
+            models
+        ));
+        assert!(!cmd_is_our_llama(
+            "/x/meow-engine serve --port 1 /tmp/meow-home/models/repo/q4.gguf",
+            models
+        ));
+    }
+
 }

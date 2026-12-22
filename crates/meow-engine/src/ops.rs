@@ -5,7 +5,7 @@
 //! rayon. Later phases replace hot paths with NEON/Metal kernels and expert
 //! streaming while keeping this module as the reference implementation.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 
 use crate::gguf::{TensorInfo, WeightData};
@@ -175,7 +175,10 @@ pub fn matvec(wd: &WeightData, t: &TensorInfo, x: &[f32]) -> Result<Vec<f32>> {
     }
     let bytes = wd.tensor_bytes(t)?;
     let row_bytes = t.ty.row_bytes(cols)?;
-    if bytes.len() < row_bytes * rows {
+    let needed = row_bytes
+        .checked_mul(rows)
+        .ok_or_else(|| anyhow::anyhow!("tensor {} byte size overflow", t.name))?;
+    if bytes.len() < needed {
         bail!(
             "tensor {} too small: {} bytes for {} rows of {}",
             t.name,
@@ -195,6 +198,7 @@ pub fn matvec(wd: &WeightData, t: &TensorInfo, x: &[f32]) -> Result<Vec<f32>> {
                 | crate::quant::GgmlType::Q6_K
                 | crate::quant::GgmlType::IQ2_XXS
                 | crate::quant::GgmlType::Q2_K
+                | crate::quant::GgmlType::Q8_0
         )
         && cols % 256 == 0;
     let use_bf16 = ty == crate::quant::GgmlType::BF16
@@ -278,6 +282,35 @@ pub fn f16_roundtrip(_x: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::quant::GgmlType;
+
+    #[test]
+    fn raw_matvec_rejects_short_buffers_and_missing_hc_tail() {
+        assert!(matvec_raw(GgmlType::F32, &[0u8; 4], 1, 2, &[1.0]).is_err());
+        let x = [0.5f32; 257];
+        let short_tail = [];
+        assert!(matvec_q4_0_rows(&[0u8; 160], 1, 1, &x, Some((&short_tail, 1))).is_err());
+        assert!(matvec_q8_0_rows(&[0u8; 288], 1, 1, &x, Some((&short_tail, 1))).is_err());
+    }
+
+    #[test]
+    fn batch_matvec_supports_more_than_u16_specifications() {
+        let weight = 2.0f32.to_le_bytes();
+        let x = [3.0f32];
+        let specs: Vec<RawSpec<'_>> = (0..=65_536)
+            .map(|_| RawSpec {
+                name: "s",
+                ty: GgmlType::F32,
+                cols: 1,
+                rows: 1,
+                bytes: &weight,
+                x: &x,
+            })
+            .collect();
+        let out = matvec_multi(&specs).unwrap();
+        assert_eq!(out.len(), 65_537);
+        assert_eq!(out[0], vec![6.0]);
+        assert_eq!(out[65_536], vec![6.0]);
+    }
 
     #[test]
     fn rms_norm_matches_reference() {
@@ -367,7 +400,8 @@ pub fn matvec_raw(
         bail!("matvec_raw: x len {} != cols {cols}", x.len());
     }
     let rb = ty.row_bytes(cols)?;
-    if bytes.len() < rb * rows {
+    let needed = rb.checked_mul(rows).context("matvec_raw: byte size overflow")?;
+    if bytes.len() < needed {
         bail!("matvec_raw: buffer too small");
     }
     let mut out = vec![0.0f32; rows];
@@ -391,7 +425,7 @@ pub fn matvec_raw(
         });
     } else {
         out.par_iter_mut().enumerate().for_each(|(r, slot)| {
-            *slot = dot_row(ty, &bytes[r * rb..(r + 1) * rb], x).unwrap_or(0.0);
+            *slot = dot_row(ty, &bytes[r * rb..(r + 1) * rb], x).unwrap_or(f32::NAN);
         });
     }
     Ok(out)
@@ -407,13 +441,21 @@ pub fn matvec_q8_0_rows(
     x: &[f32],
     tail: Option<(&[f32], usize)>,
 ) -> Result<Vec<f32>> {
-    let cols = blocks * 256;
+    let cols = blocks.checked_mul(256).context("matvec_q8_0_rows: dimension overflow")?;
     let tail_cols = tail.map(|t| t.1).unwrap_or(0);
-    if x.len() != cols + tail_cols {
-        bail!("matvec_q8_0_rows: x len {} != {}", x.len(), cols + tail_cols);
+    let expected = cols.checked_add(tail_cols).context("matvec_q8_0_rows: dimension overflow")?;
+    if x.len() != expected {
+        bail!("matvec_q8_0_rows: x len {} != {expected}", x.len());
     }
-    let row_bytes = blocks * 288;
-    if bytes.len() < rows * row_bytes {
+    if let Some((t, tc)) = tail {
+        let needed = rows.checked_mul(tc).context("matvec_q8_0_rows: tail size overflow")?;
+        if t.len() < needed {
+            bail!("matvec_q8_0_rows: tail buffer too small");
+        }
+    }
+    let row_bytes = blocks.checked_mul(288).context("matvec_q8_0_rows: row size overflow")?;
+    let needed = rows.checked_mul(row_bytes).context("matvec_q8_0_rows: byte size overflow")?;
+    if bytes.len() < needed {
         bail!("matvec_q8_0_rows: buffer too small");
     }
     let xq = crate::quant::quantize_q8a_row(&x[..cols]);
@@ -443,29 +485,59 @@ pub fn matvec_q4_0_rows(
     x: &[f32],
     tail: Option<(&[f32], usize)>,
 ) -> Result<Vec<f32>> {
-    let cols = blocks * 256;
+    let cols = blocks.checked_mul(256).context("matvec_q4_0_rows: dimension overflow")?;
     let tail_cols = tail.map(|t| t.1).unwrap_or(0);
-    if x.len() != cols + tail_cols {
-        bail!("matvec_q4_0_rows: x len {} != {}", x.len(), cols + tail_cols);
+    let expected = cols.checked_add(tail_cols).context("matvec_q4_0_rows: dimension overflow")?;
+    if x.len() != expected {
+        bail!("matvec_q4_0_rows: x len {} != {expected}", x.len());
     }
-    let row_bytes = blocks * 160;
-    if bytes.len() < rows * row_bytes {
+    if let Some((t, tc)) = tail {
+        let needed = rows.checked_mul(tc).context("matvec_q4_0_rows: tail size overflow")?;
+        if t.len() < needed {
+            bail!("matvec_q4_0_rows: tail buffer too small");
+        }
+    }
+    let row_bytes = blocks.checked_mul(160).context("matvec_q4_0_rows: row size overflow")?;
+    let needed = rows.checked_mul(row_bytes).context("matvec_q4_0_rows: byte size overflow")?;
+    if bytes.len() < needed {
         bail!("matvec_q4_0_rows: buffer too small");
     }
     let xq = crate::quant::quantize_q8a_row(&x[..cols]);
     let mut out = vec![0.0f32; rows];
-    out.par_iter_mut().enumerate().for_each(|(r, slot)| {
-        let mut v = crate::quant::dot_q4_0_f32scale_q8a_row(
-            &bytes[r * row_bytes..(r + 1) * row_bytes],
-            &xq,
-        );
-        if let Some((t, tc)) = tail {
-            let base = r * tc;
-            for j in 0..tc {
-                v += t[base + j] * x[cols + j];
+    out.par_chunks_mut(4).enumerate().for_each(|(ci, chunk)| {
+        let r0 = ci * 4;
+        if chunk.len() == 4 {
+            let v4 = crate::quant::dot_q4_0_f32scale_q8a_4rows(
+                &bytes[r0 * row_bytes..],
+                row_bytes,
+                &xq,
+            );
+            for (j, slot) in chunk.iter_mut().enumerate() {
+                let mut v = v4[j];
+                if let Some((t, tc)) = tail {
+                    let base = (r0 + j) * tc;
+                    for k in 0..tc {
+                        v += t[base + k] * x[cols + k];
+                    }
+                }
+                *slot = v;
+            }
+        } else {
+            for (j, slot) in chunk.iter_mut().enumerate() {
+                let r = r0 + j;
+                let mut v = crate::quant::dot_q4_0_f32scale_q8a_row(
+                    &bytes[r * row_bytes..(r + 1) * row_bytes],
+                    &xq,
+                );
+                if let Some((t, tc)) = tail {
+                    let base = r * tc;
+                    for k in 0..tc {
+                        v += t[base + k] * x[cols + k];
+                    }
+                }
+                *slot = v;
             }
         }
-        *slot = v;
     });
     Ok(out)
 }
@@ -474,7 +546,9 @@ pub fn matvec_q4_0_rows(
 /// Each row is computed with the same kernel as `matvec`, so results match
 /// the single-matrix path; only activation quantization and fan-out are shared.
 pub fn matvec_multi(specs: &[RawSpec<'_>]) -> Result<Vec<Vec<f32>>> {
-    use crate::quant::{dot_row_q8a, quantize_q8a_row, GgmlType};
+    use crate::quant::{
+        dot_bf16_prepared, dot_row_q8a, prepare_bf16, quantize_q8a_row, GgmlType,
+    };
     let mut total_rows = 0usize;
     let mut row_bytes = Vec::with_capacity(specs.len());
     for s in specs {
@@ -487,7 +561,10 @@ pub fn matvec_multi(specs: &[RawSpec<'_>]) -> Result<Vec<Vec<f32>>> {
             );
         }
         let rb = s.ty.row_bytes(s.cols)?;
-        if s.bytes.len() < rb * s.rows {
+        let needed = rb
+            .checked_mul(s.rows)
+            .with_context(|| format!("tensor {} byte size overflow", s.name))?;
+        if s.bytes.len() < needed {
             bail!(
                 "tensor {} too small: {} bytes for {} rows of {}",
                 s.name,
@@ -497,7 +574,9 @@ pub fn matvec_multi(specs: &[RawSpec<'_>]) -> Result<Vec<Vec<f32>>> {
             );
         }
         row_bytes.push(rb);
-        total_rows += s.rows;
+        total_rows = total_rows
+            .checked_add(s.rows)
+            .context("batch matvec row count overflow")?;
     }
     if total_rows == 0 {
         return Ok(vec![Vec::new(); specs.len()]);
@@ -515,7 +594,7 @@ pub fn matvec_multi(specs: &[RawSpec<'_>]) -> Result<Vec<Vec<f32>>> {
             && s.cols % 256 == 0
             && matches!(
                 s.ty,
-                GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::IQ2_XXS | GgmlType::Q2_K
+                GgmlType::Q4_K | GgmlType::Q6_K | GgmlType::IQ2_XXS | GgmlType::Q2_K | GgmlType::Q8_0
             )
         {
             let key = (s.x.as_ptr(), s.x.len());
@@ -530,28 +609,49 @@ pub fn matvec_multi(specs: &[RawSpec<'_>]) -> Result<Vec<Vec<f32>>> {
             xqs.push(None);
         }
     }
+    let bf16_enabled = crate::quant::bf16_dot_supported();
+    let mut xbs: Vec<Option<std::sync::Arc<Vec<u16>>>> = Vec::with_capacity(specs.len());
+    let mut bcache: Vec<(*const f32, usize, std::sync::Arc<Vec<u16>>)> = Vec::new();
+    for s in specs {
+        if bf16_enabled && s.ty == GgmlType::BF16 && s.cols % 8 == 0 {
+            let key = (s.x.as_ptr(), s.x.len());
+            if let Some((_, _, b)) = bcache.iter().find(|(p, l, _)| (*p, *l) == key) {
+                xbs.push(Some(b.clone()));
+            } else {
+                let b = std::sync::Arc::new(prepare_bf16(s.x));
+                bcache.push((key.0, key.1, b.clone()));
+                xbs.push(Some(b));
+            }
+        } else {
+            xbs.push(None);
+        }
+    }
     let _prof_t0 = if profile_on() { Some(std::time::Instant::now()) } else { None };
-    let out: Vec<Vec<f32>> = (0..specs.len())
+    let mut row_spec: Vec<usize> = Vec::with_capacity(total_rows);
+    for (si, s) in specs.iter().enumerate() {
+        row_spec.extend(std::iter::repeat(si).take(s.rows));
+    }
+    let flat: Vec<f32> = (0..total_rows)
         .into_par_iter()
-        .map(|si| {
+        .map(|gi| {
+            let si = row_spec[gi] as usize;
+            let r = gi - starts[si];
             let s = &specs[si];
             let rb = row_bytes[si];
-            let q = xqs[si].as_deref();
-            let mut res = vec![0.0f32; s.rows];
-            if let Some(q) = q {
-                res.par_iter_mut().enumerate().for_each(|(r, slot)| {
-                    *slot = dot_row_q8a(s.ty, &s.bytes[r * rb..(r + 1) * rb], q);
-                });
+            let row = &s.bytes[r * rb..(r + 1) * rb];
+            if let Some(q) = xqs[si].as_deref() {
+                dot_row_q8a(s.ty, row, q)
+            } else if let Some(b) = xbs[si].as_deref() {
+                dot_bf16_prepared(row, b)
             } else {
-                res.par_iter_mut().enumerate().for_each(|(r, slot)| {
-                    *slot = dot_row(s.ty, &s.bytes[r * rb..(r + 1) * rb], s.x).unwrap_or(0.0);
-                });
+                dot_row(s.ty, row, s.x).unwrap_or(f32::NAN)
             }
-            res
         })
         .collect();
+    let out: Vec<Vec<f32>> = (0..specs.len())
+        .map(|si| flat[starts[si]..starts[si + 1]].to_vec())
+        .collect();
     if let Some(t0) = _prof_t0 {
-        // Attribute the whole batch to the first spec so MoE batches stay visible.
         if let Some(first) = specs.first() {
             profile_add(first.name, t0.elapsed().as_secs_f64());
         }

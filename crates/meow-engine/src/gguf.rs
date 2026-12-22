@@ -138,7 +138,10 @@ pub struct TensorInfo {
 impl TensorInfo {
     /// Row length in elements (input dimension for matrices).
     pub fn cols(&self) -> usize {
-        self.dims.first().copied().unwrap_or(0) as usize
+        self.dims
+            .first()
+            .and_then(|&v| usize::try_from(v).ok())
+            .unwrap_or(usize::MAX)
     }
 
     /// Number of rows (output dimension for matrices; 1 for vectors).
@@ -146,15 +149,22 @@ impl TensorInfo {
         if self.dims.len() <= 1 {
             1
         } else {
-            self.dims[1] as usize
+            usize::try_from(self.dims[1]).unwrap_or(usize::MAX)
         }
     }
 
     pub fn nbytes(&self) -> Result<usize> {
         let cols = self.cols();
-        let rows: u64 = self.dims.iter().skip(1).copied().product::<u64>().max(1);
+        let rows = self
+            .dims
+            .iter()
+            .skip(1)
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            .context("tensor dimension product overflow")?
+            .max(1);
+        let rows = usize::try_from(rows).context("tensor row count exceeds address space")?;
         let row_b = self.ty.row_bytes(cols)?;
-        Ok(row_b * rows as usize)
+        row_b.checked_mul(rows).context("tensor byte size overflow")
     }
 }
 
@@ -183,7 +193,10 @@ impl Cursor {
         self.r
             .read_exact(buf)
             .context("unexpected end of GGUF file")?;
-        self.pos += buf.len() as u64;
+        self.pos = self
+            .pos
+            .checked_add(buf.len() as u64)
+            .context("GGUF cursor position overflow")?;
         Ok(())
     }
     fn read_u8(&mut self) -> Result<u8> {
@@ -292,10 +305,10 @@ impl GgufFile {
         if !(1..=3).contains(&version) {
             bail!("unsupported GGUF version {version}");
         }
-        let tensor_count = cur.read_u64()? as usize;
-        let kv_count = cur.read_u64()? as usize;
+        let tensor_count = usize::try_from(cur.read_u64()?).context("GGUF tensor count overflow")?;
+        let kv_count = usize::try_from(cur.read_u64()?).context("GGUF metadata count overflow")?;
 
-        let mut metadata = HashMap::with_capacity(kv_count);
+        let mut metadata = HashMap::with_capacity(kv_count.min(1 << 20));
         for _ in 0..kv_count {
             let key = cur.read_string()?;
             let ty = cur.read_u32()?;
@@ -303,7 +316,7 @@ impl GgufFile {
             metadata.insert(key, value);
         }
 
-        let mut tensors = Vec::with_capacity(tensor_count);
+        let mut tensors = Vec::with_capacity(tensor_count.min(1 << 20));
         for _ in 0..tensor_count {
             let name = cur.read_string()?;
             let n_dims = cur.read_u32()? as usize;
@@ -332,7 +345,16 @@ impl GgufFile {
             .unwrap_or(32)
             .max(1);
         let pos = cur.pos;
-        let data_offset = (pos + alignment - 1) / alignment * alignment;
+        if !alignment.is_power_of_two() || alignment > (1 << 20) {
+            bail!("invalid GGUF alignment {alignment}");
+        }
+        let data_offset = pos
+            .checked_add(alignment - 1)
+            .map(|v| v / alignment * alignment)
+            .context("GGUF data alignment overflow")?;
+        if data_offset > file_len {
+            bail!("GGUF data section starts beyond file size");
+        }
 
         // Validate every tensor range once up front.
         for t in &tensors {
@@ -424,17 +446,27 @@ impl WeightData {
             // SAFETY: mapping is read-only and lives for the lifetime of WeightData;
             // Drop unmaps it after all tensor reads/sub-slices are gone.
             let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
-            let direct_file = File::open(path).ok().map(|f| {
-                #[cfg(target_os = "macos")]
-                {
-                    use std::os::unix::io::AsRawFd;
-                    // F_NOCACHE = 48 on macOS: bypass unified buffer cache.
-                    unsafe {
-                        libc::fcntl(f.as_raw_fd(), 48, 1);
+            let direct_file = match File::open(path) {
+                Ok(f) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        // F_NOCACHE = 48 on macOS: bypass unified buffer cache.
+                        let rc = unsafe { libc::fcntl(f.as_raw_fd(), 48, 1) };
+                        if rc != 0 {
+                            eprintln!(
+                                "WeightData: F_NOCACHE failed ({}); using the normal positioned-read path",
+                                std::io::Error::last_os_error()
+                            );
+                        }
                     }
+                    Some(f)
                 }
-                f
-            });
+                Err(e) => {
+                    eprintln!("WeightData: direct-I/O descriptor open failed ({e}); using the mapped file descriptor");
+                    None
+                }
+            };
             Ok(Self {
                 bytes,
                 owned: None,
@@ -469,10 +501,15 @@ impl WeightData {
     }
 
     pub fn tensor_bytes(&self, t: &TensorInfo) -> Result<&[u8]> {
-        let start = (self.data_offset + t.offset) as usize;
+        let start = self
+            .data_offset
+            .checked_add(t.offset)
+            .and_then(|v| usize::try_from(v).ok())
+            .context("tensor byte offset overflow")?;
         let len = t.nbytes()?;
+        let end = start.checked_add(len).context("tensor byte range overflow")?;
         let raw = self.raw();
-        raw.get(start..start + len)
+        raw.get(start..end)
             .ok_or_else(|| anyhow!("tensor {} outside mapped file", t.name))
     }
 
@@ -484,13 +521,19 @@ impl WeightData {
     /// touching the mmap. Used for streamed MoE experts so they do not
     /// compete with the mapped dense weights for resident file pages.
     pub fn read_range(&self, tensor_offset: u64, len: usize) -> Result<Vec<u8>> {
-        let abs = self.data_offset + tensor_offset;
+        let abs = self
+            .data_offset
+            .checked_add(tensor_offset)
+            .context("read range offset overflow")?;
         let file_len = if cfg!(unix) {
             self.raw().len() as u64
         } else {
             self.owned.as_ref().map(|v| v.len() as u64).unwrap_or(0)
         };
-        if abs + len as u64 > file_len {
+        let end = abs
+            .checked_add(len as u64)
+            .context("read range length overflow")?;
+        if end > file_len {
             bail!("read range {abs}+{len} beyond file length {file_len}");
         }
         let mut buf = vec![0u8; len];
@@ -535,3 +578,26 @@ impl Drop for WeightData {
 // SAFETY: the mapping is read-only and immutable after construction.
 unsafe impl Send for WeightData {}
 unsafe impl Sync for WeightData {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tensor_byte_size_rejects_overflow() {
+        let tensor = TensorInfo {
+            name: "overflow".to_string(),
+            dims: vec![u64::MAX, 2],
+            ty: GgmlType::F32,
+            offset: 0,
+        };
+        assert!(tensor.nbytes().is_err());
+        let tensor = TensorInfo {
+            name: "too-wide".to_string(),
+            dims: vec![u64::MAX, u64::MAX],
+            ty: GgmlType::F32,
+            offset: 0,
+        };
+        assert!(tensor.nbytes().is_err());
+    }
+}

@@ -536,8 +536,9 @@ impl Qwen4Model {
         one(&moe.gate_exps) + one(&moe.up_exps) + one(&moe.down_exps)
     }
 
-    /// Preload the highest-frequency learned experts up to 90% of the cache
-    /// budget. Skipped on a cold start (no learned counts yet).
+    /// Preload the highest-frequency learned experts up to the cache budget
+    /// (reserving a small margin for misses). Skipped on a cold start (no
+    /// learned counts yet).
     fn preload_hot_experts(&self) -> Result<usize> {
         let (max_bytes, counts, n_expert) = {
             let cache = self.expert_cache.lock().unwrap();
@@ -561,7 +562,7 @@ impl Qwen4Model {
             return Ok(0);
         }
         candidates.sort_by(|a, b| b.0.cmp(&a.0));
-        let budget = max_bytes / 10 * 9;
+        let budget = max_bytes.saturating_sub(16 * 1024 * 1024);
         let mut chosen = Vec::new();
         let mut total = 0usize;
         for (c, layer, e, bytes) in candidates {
@@ -729,25 +730,31 @@ impl Qwen4Model {
                     let new_freq = cache.freq_counts[base + e].max(1);
                     let mut admit = true;
                     if cache.bytes + ce.bytes > max_bytes {
-                        // LFU admission: a cold/rare expert never evicts a hotter one.
-                        let min_freq = cache
-                            .lfu
-                            .first_key_value()
-                            .map(|(&(f, _), _)| f)
-                            .unwrap_or(0);
-                        if new_freq < min_freq {
-                            admit = false;
-                        } else {
-                            while cache.bytes + ce.bytes > max_bytes {
-                                let Some((_, victim_key)) = cache.lfu.pop_first() else {
+                        // Select victims first, then commit. A failed admission must not
+                        // evict entries, and a cold expert must not evict a hotter one.
+                        let need = cache.bytes + ce.bytes - max_bytes;
+                        let mut saved = 0usize;
+                        let mut victims = Vec::new();
+                        for (&(freq, _), victim_key) in cache.lfu.iter() {
+                            if freq > new_freq {
+                                break;
+                            }
+                            if let Some(old) = cache.entries.get(victim_key) {
+                                saved += old.expert.bytes;
+                                victims.push(*victim_key);
+                                if saved >= need {
                                     break;
-                                };
-                                if let Some(old) = cache.entries.remove(&victim_key) {
-                                    cache.bytes -= old.expert.bytes;
                                 }
                             }
-                            if cache.bytes + ce.bytes > max_bytes {
-                                admit = false;
+                        }
+                        if saved < need {
+                            admit = false;
+                        } else {
+                            for victim_key in victims {
+                                if let Some(old) = cache.entries.remove(&victim_key) {
+                                    cache.lfu.remove(&(old.freq, old.last));
+                                    cache.bytes -= old.expert.bytes;
+                                }
                             }
                         }
                     }
@@ -789,6 +796,12 @@ impl Qwen4Model {
 
     fn ple_embedding(&self, token: u32, prev1: Option<u32>, prev2: Option<u32>) -> Result<Vec<f32>> {
         let c = &self.config;
+        if c.n_gram > 3 {
+            bail!(
+                "PLE n_gram_size {} is not supported by the two-token history state (maximum 3)",
+                c.n_gram
+            );
+        }
         let table = self
             .per_layer_embd
             .as_ref()
@@ -945,6 +958,14 @@ impl Qwen4Model {
         )?;
         let inv_hc = 1.0f32 / hc as f32;
         let n_lo = c.hc_low_rank;
+        let expected = if with_inject { n_lo + hc } else { n_lo };
+        if lo_inject.len() < expected {
+            bail!(
+                "HC projection produced {} values, expected at least {} (separate down/inject tensors are not supported)",
+                lo_inject.len(),
+                expected
+            );
+        }
         let mut lo = vec![0.0f32; n_lo];
         for i in 0..n_lo {
             lo[i] = ops::silu(lo_inject[i] * inv_hc);
@@ -1448,8 +1469,9 @@ impl Qwen4Model {
         Ok(out)
     }
 
-    /// Run one token through the model, returning vocab logits.
-    pub fn forward(&self, st: &mut Qwen4State, token: u32) -> Result<Vec<f32>> {
+    /// Run one token through the trunk and return the raw hyper-connection
+    /// state (4 × 2048, before the output mixer / LM head).
+    pub fn forward_hidden(&self, st: &mut Qwen4State, token: u32) -> Result<Vec<f32>> {
         if st.pos >= st.max_seq {
             bail!("context full at {} tokens", st.max_seq);
         }
@@ -1457,7 +1479,6 @@ impl Qwen4Model {
         let c = &self.config;
         let n_embd = c.n_embd;
         let hc = c.hc;
-        let hc_dim = hc * n_embd;
         let t_fwd = Instant::now();
         let t = Instant::now();
         let emb = self.embedding_row(token)?;
@@ -1520,20 +1541,37 @@ impl Qwen4Model {
             self.hc_combine(&mut st.hc, &ffn_out, &ffn_inject);
         }
 
-        let t = Instant::now();
-        let (flat, _) = self.hc_mix(&self.output_hc, &st.hc, false)?;
-        q4_add(1, t);
-        if flat.len() != n_embd || hc_dim != st.hc.len() {
-            bail!("output hc mix size mismatch");
-        }
-        let t = Instant::now();
-        let logits = ops::matvec(&self.wd, &self.output, &flat)?;
-        q4_add(5, t);
+        let hidden = st.hc.clone();
         q4_add(6, t_fwd);
         st.prev2 = st.prev1;
         st.prev1 = Some(token);
         st.pos += 1;
+        Ok(hidden)
+    }
+
+    /// Output-mixer + LM head for a previously computed raw HC state.
+    pub fn logits_from_hidden(&self, hidden: &[f32]) -> Result<Vec<f32>> {
+        let c = &self.config;
+        let hc_dim = c.hc * c.n_embd;
+        if hidden.len() != hc_dim {
+            bail!("hidden size mismatch: {} != {hc_dim}", hidden.len());
+        }
+        let t = Instant::now();
+        let (flat, _) = self.hc_mix(&self.output_hc, hidden, false)?;
+        q4_add(1, t);
+        if flat.len() != c.n_embd {
+            bail!("output hc mix size mismatch: {} != {}", flat.len(), c.n_embd);
+        }
+        let t = Instant::now();
+        let logits = ops::matvec(&self.wd, &self.output, &flat)?;
+        q4_add(5, t);
         Ok(logits)
+    }
+
+    /// Run one token through the model, returning vocab logits.
+    pub fn forward(&self, st: &mut Qwen4State, token: u32) -> Result<Vec<f32>> {
+        let h = self.forward_hidden(st, token)?;
+        self.logits_from_hidden(&h)
     }
 }
 
@@ -1603,6 +1641,160 @@ pub struct Qwen4State {
     ple_conv: Vec<Vec<f32>>,
     prev1: Option<u32>,
     prev2: Option<u32>,
+}
+
+/// Compact point-in-time copy of a `Qwen4State` (only used KV/indexer
+/// prefixes) used for prompt prefix-cache snapshots.
+pub struct Qwen4Snapshot {
+    pub pos: usize,
+    hc: Vec<f32>,
+    conv: Vec<Vec<f32>>,
+    ssm: Vec<Vec<f32>>,
+    k_cache: Vec<Vec<f32>>,
+    v_cache: Vec<Vec<f32>>,
+    pending_k: Vec<Vec<f32>>,
+    pending_count: Vec<usize>,
+    pooled_k: Vec<Vec<f32>>,
+    pooled_count: Vec<usize>,
+    ple_conv: Vec<Vec<f32>>,
+    prev1: Option<u32>,
+    prev2: Option<u32>,
+}
+
+impl Qwen4Snapshot {
+    /// Approximate retained bytes of this snapshot (for prefix-cache limits).
+    pub fn bytes(&self) -> usize {
+        let mut n = self
+            .hc
+            .len()
+            .saturating_add(self.pending_count.len())
+            .saturating_add(self.pooled_count.len());
+        let vecs = |v: &Vec<Vec<f32>>| -> usize {
+            v.iter().fold(0usize, |n, x| n.saturating_add(x.len()))
+        };
+        for values in [
+            &self.conv,
+            &self.ssm,
+            &self.k_cache,
+            &self.v_cache,
+            &self.pending_k,
+            &self.pooled_k,
+            &self.ple_conv,
+        ] {
+            n = n.saturating_add(vecs(values));
+        }
+        n.saturating_mul(std::mem::size_of::<f32>())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty_snapshot_for_test() -> Self {
+        Self {
+            pos: 0,
+            hc: Vec::new(),
+            conv: Vec::new(),
+            ssm: Vec::new(),
+            k_cache: Vec::new(),
+            v_cache: Vec::new(),
+            pending_k: Vec::new(),
+            pending_count: Vec::new(),
+            pooled_k: Vec::new(),
+            pooled_count: Vec::new(),
+            ple_conv: Vec::new(),
+            prev1: None,
+            prev2: None,
+        }
+    }
+}
+
+impl Qwen4Model {
+    /// Capture the current recurrent/KV/indexer state at `st.pos` without
+    /// allocating full `max_seq` KV capacity for every snapshot.
+    pub fn snapshot_state(&self, st: &Qwen4State) -> Qwen4Snapshot {
+        let c = &self.config;
+        let kv_dim = c.n_head_kv * c.head_dim;
+        let n_blocks = c.kpool;
+        let mut k_cache = Vec::with_capacity(c.n_layer);
+        let mut v_cache = Vec::with_capacity(c.n_layer);
+        let mut pending_k = Vec::with_capacity(c.n_layer);
+        let mut pooled_k = Vec::with_capacity(c.n_layer);
+        for i in 0..c.n_layer {
+            if c.recurrent[i] {
+                k_cache.push(Vec::new());
+                v_cache.push(Vec::new());
+                pooled_k.push(Vec::new());
+            } else {
+                let used = st.pos * kv_dim;
+                k_cache.push(st.k_cache[i][..used.min(st.k_cache[i].len())].to_vec());
+                v_cache.push(st.v_cache[i][..used.min(st.v_cache[i].len())].to_vec());
+                let used_pooled = st.pooled_count[i] * c.indexer_head_dim;
+                pooled_k.push(st.pooled_k[i][..used_pooled.min(st.pooled_k[i].len())].to_vec());
+            }
+            pending_k.push(st.pending_k[i].clone());
+        }
+        let _ = n_blocks;
+        Qwen4Snapshot {
+            pos: st.pos,
+            hc: st.hc.clone(),
+            conv: st.conv.clone(),
+            ssm: st.ssm.clone(),
+            k_cache,
+            v_cache,
+            pending_k,
+            pending_count: st.pending_count.clone(),
+            pooled_k,
+            pooled_count: st.pooled_count.clone(),
+            ple_conv: st.ple_conv.clone(),
+            prev1: st.prev1,
+            prev2: st.prev2,
+        }
+    }
+
+    /// Restore a fresh state from a snapshot (allocates `max_seq` capacity).
+    pub fn restore_state(&self, snap: &Qwen4Snapshot, max_seq: usize) -> Result<Qwen4State> {
+        let c = &self.config;
+        if snap.pos > max_seq {
+            bail!("snapshot pos {} exceeds max_seq {max_seq}", snap.pos);
+        }
+        let mut st = self.new_state(max_seq)?;
+        let kv_dim = c.n_head_kv * c.head_dim;
+        let idx_d = c.indexer_head_dim;
+        for i in 0..c.n_layer {
+            if !c.recurrent[i] {
+                let used = snap.pos * kv_dim;
+                if snap.k_cache[i].len() < used || snap.v_cache[i].len() < used {
+                    bail!("snapshot KV cache truncated for layer {i}");
+                }
+                st.k_cache[i][..used].copy_from_slice(&snap.k_cache[i][..used]);
+                st.v_cache[i][..used].copy_from_slice(&snap.v_cache[i][..used]);
+                let used_pooled = snap.pooled_count[i] * idx_d;
+                if snap.pooled_k[i].len() < used_pooled {
+                    bail!("snapshot indexer pool truncated for layer {i}");
+                }
+                st.pooled_k[i][..used_pooled].copy_from_slice(&snap.pooled_k[i][..used_pooled]);
+            }
+            if snap.pending_k[i].len() == st.pending_k[i].len() {
+                st.pending_k[i].copy_from_slice(&snap.pending_k[i]);
+            }
+        }
+        st.hc.copy_from_slice(&snap.hc);
+        for i in 0..c.n_layer {
+            if snap.conv[i].len() == st.conv[i].len() {
+                st.conv[i].copy_from_slice(&snap.conv[i]);
+            }
+            if snap.ssm[i].len() == st.ssm[i].len() {
+                st.ssm[i].copy_from_slice(&snap.ssm[i]);
+            }
+            if snap.ple_conv[i].len() == st.ple_conv[i].len() {
+                st.ple_conv[i].copy_from_slice(&snap.ple_conv[i]);
+            }
+        }
+        st.pending_count = snap.pending_count.clone();
+        st.pooled_count = snap.pooled_count.clone();
+        st.prev1 = snap.prev1;
+        st.prev2 = snap.prev2;
+        st.pos = snap.pos;
+        Ok(st)
+    }
 }
 
 pub static Q4_MOE_TIME: [AtomicU64; 5] = [
