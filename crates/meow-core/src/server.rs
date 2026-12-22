@@ -826,8 +826,17 @@ async fn unload_model(
     Extension(auth): Extension<AuthInfo>,
 ) -> ApiResult<Json<Value>> {
     require(&auth, "chat")?;
-    state.engine.unload().await;
-    Ok(Json(json!({ "loaded": null })))
+    if state.engine.unload().await {
+        return Ok(Json(json!({ "loaded": null, "unloaded": true })));
+    }
+    // Don't cut an in-flight reply in half: report busy and leave it loaded.
+    let loaded = state.engine.loaded().await;
+    Ok(Json(json!({
+        "loaded": loaded,
+        "unloaded": false,
+        "busy": true,
+        "note": "The model is still generating a reply and will stay loaded until it finishes."
+    })))
 }
 
 #[derive(Deserialize)]
@@ -852,7 +861,11 @@ async fn delete_model(
         .map(|l| l.group_id == gid)
         .unwrap_or(false)
     {
-        state.engine.unload().await;
+        if !state.engine.unload().await {
+            return Err(ApiError::conflict(
+                "The model is still generating a reply; try deleting it again when it finishes.",
+            ));
+        }
     }
     let removed =
         inventory::remove_model_group(&state.config, &state.db, gid).map_err(ApiError::internal)?;
@@ -1771,7 +1784,7 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
     .await
     .context("HTTP server error")?;
     // Tier down the model process on exit so no orphan llama-server stays alive.
-    shutdown_state.engine.unload().await;
+    shutdown_state.engine.unload_now().await;
     // Last line of defence: sweep any orphaned llama-server for this home.
     let reaped = crate::engine::reap_orphaned_llamas(&shutdown_state.config);
     if reaped > 0 {

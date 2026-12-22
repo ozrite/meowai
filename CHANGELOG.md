@@ -2,6 +2,27 @@
 
 All notable changes to MeowAI are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.12.0] — 2026-12-22
+
+The "never cut off a reply" release: reliable keyless search + active-request-safe engine lifecycle + automatic reconnect.
+
+### Fixed
+- **Replies no longer die with “Load failed” when the engine is unloaded or crashes mid-generation.** The engine now tracks active requests with an RAII guard held from the upstream call through the full SSE stream. `unload()` and model switches drain active requests before stopping `llama-server` (30 s unload timeout, 180 s switch timeout; shutdown skips draining); the idle reaper skips busy engines. `/api/models/unload` returns `{unloaded:false,busy:true,note}` instead of killing a live reply, and deleting a model returns 409 while it is generating.
+- **`web_search` keyless general search fixed** — DuckDuckGo HTML GET was challenged with HTTP 202; we now POST `html.duckduckgo.com/html/` (form `q=...&kl=us-en`), which returned 10 clean direct-URL results in 1.0–1.4 s on 5/5 test queries, with lite POST fallback. General queries prefer DuckDuckGo → Bing RSS → optional SearXNG.
+- **News queries use Google News RSS** (topic WORLD / top stories for broad asks, `search?q=<q> when:2d` for specific ones), merged with up to 2 on-topic Bing News RSS direct URLs (Bing RSS was returning unrelated junk for several queries); DuckDuckGo fills in if Google fails. Google News items include `source`, `date`, `via` and a note to cite titles instead of fetching `news.google.com` redirect links.
+- **`web_fetch` HTTP errors are annotated** — status ≥ 400 or empty text adds a `note` so models stop treating 401/403 blocks as page content.
+- **Chat auto-recovers from engine drops** — `NetworkDropError` in the SSE client triggers one automatic `unload → load → retry` cycle with a clear "Reconnecting…" phase; if the wrap-up fails its error is surfaced; tool results sent to the model can be up to 13 000 chars (room for 25 compact search hits). Agent system prompt explains capped lists (e.g. "top 100 news" → give the best items that fit and say it is capped, never loop).
+
+### Added
+- `maxResults` up to 25 for `web_search` (default 8).
+- Tests for DuckDuckGo HTML parsing, on-topic Bing filtering, Google News parse + intent/feed selection + merge dedupe — 45 Rust tests total.
+
+### Verified
+- Search API: "rust tokio select macro" → `duckduckgo`, 10 direct results, 1.24 s; "top world news today" → `google_news`, 12 items (Guardian/AP/BBC), 2.29 s; "latest AI release news" → `google_news` 12 fresh items, 1.29 s.
+- Your exact prompt ("so whats i going on today, bring top 100 news from all over the world", Qwen4-35B-A3B IQ2_XXS, Agent tools): one search (1.4 s) → answer with global headlines cited by outlet, "capped list from today's headlines", no loop error.
+- Concurrent unload during a 4B generation paused **19.6 s** until the reply finished (all 726 tokens, 570 words), then unloaded cleanly with HTTP 200.
+- Killing `llama-server` mid-reply: a new server spawned within 1 s, the UI auto-retried and completed the answer (283 tokens) with zero errors.
+
 ## [0.11.0] — 2026-12-22
 
 The "always searches, always answers" release: fast multi-provider web tools + a hardened agent loop.

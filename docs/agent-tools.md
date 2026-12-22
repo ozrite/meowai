@@ -22,8 +22,8 @@ code, not user data.
 
 | Extension id | Tool name | Group | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `builtin.web_search` | `web_search` | Internet | **on** | Async multi-provider search: **TinyFish TinySearch API** when `TINYFISH_API_KEY` is set, otherwise a parallel race of **Bing News RSS** (primary, ~0.6 s) with DuckDuckGo HTML/lite and optional `MEOWAI_SEARX_URL` (SearXNG JSON). Returns `{provider, query, results:[{title,url,snippet,source?}]}`. Inputs `query`, `maxResults` (1–10). Timeout `MEOWAI_SEARCH_TIMEOUT_SECS` (default 8). |
-| `builtin.web_fetch` | `web_fetch` | Internet | **on** | Fetch a public URL with a **streaming 2 MB cap** (oversized bodies stop early), strip HTML/scripts, collapse whitespace, return up to 12 000 chars of readable text. Timeout `MEOWAI_FETCH_TIMEOUT_SECS` (default 15). |
+| `builtin.web_search` | `web_search` | Internet | **on** | Async multi-provider search. **News intent**: Google News RSS (topic WORLD / top stories for general news or `search?q=<q> when:2d` for specific asks) merged with up to 2 on-topic direct Bing News RSS URLs; DuckDuckGo fills if Google fails. **General**: DuckDuckGo HTML POST (`html.duckduckgo.com/html/`, lite POST fallback) first, then Bing RSS, then optional `MEOWAI_SEARX_URL` (SearXNG JSON). Setting `TINYFISH_API_KEY` switches to the TinyFish TinySearch API. Returns `{provider, query, results:[{title,url,snippet,source?,date?,via?}], note?}`. Inputs `query`, `maxResults` (1–25, default 8). Timeout `MEOWAI_SEARCH_TIMEOUT_SECS` (default 8). |
+| `builtin.web_fetch` | `web_fetch` | Internet | **on** | Fetch a public URL with a **streaming 2 MB cap** (oversized bodies stop early), strip HTML/scripts, collapse whitespace, return up to 12 000 chars of readable text, plus a `note` on HTTP 4xx/5xx or empty pages. Timeout `MEOWAI_FETCH_TIMEOUT_SECS` (default 15). |
 | `builtin.browser` | `browser` | Browser | **on** | Drive a real headless Chrome/Chromium/Edge/Brave (`--headless=new --dump-dom`): `action: "read"` → rendered text, `"html"` → capped HTML, `"screenshot"` → PNG saved under `<home>/cache/browser/`. Override the binary with `MEOWAI_BROWSER`. |
 | `builtin.browser_open` | `browser_open` | Browser | **on** | Open an `http(s)` URL in the user's normal desktop browser (`open`, `xdg-open`, `cmd /C start`). |
 | `builtin.read_file` | `read_file` | Computer | **on** | Read a UTF-8 text file inside your home folder (max 16 000 chars; 64 KB read cap). |
@@ -44,8 +44,8 @@ code, not user data.
   chat-only API key cannot execute tools). `GET /api/tools` requires `chat`.
   The desktop session key has both, so the UI works out of the box.
 - **Bounded loop**: at most **5 tool rounds** per reply, followed by a forced no-tools wrap-up round that turns gathered results into a final answer. Up to 4 calls run per round; duplicate calls (same tool + same arguments) are answered with a reuse note instead of running twice. Each tool result sent
-  back to the model is truncated at 6 000 characters. A round limit hit
-  produces a friendly error instead of looping forever.
+  back to the model is truncated at 13 000 characters. If the tool budget runs out, the model gets a forced no-tools wrap-up round; it only shows an error if that wrap-up is empty. If the SSE connection drops (engine killed or restarted), the Chat UI reloads the model and retries the turn once automatically.
+- **Safe unload**: `/api/models/unload` and model switches wait for in-flight generations to drain (up to 30 s for unload, up to 180 s for switches) before stopping `llama-server`, returning `busy` instead of killing a live reply. The idle reaper never unloads while a request is active.
 - **Abort**: Stop interrupts the stream; a running tool call is marked stopped
   and its result is not awaited after abort.
 
@@ -128,8 +128,7 @@ curl -s http://127.0.0.1:18787/api/tools/call \
   tool reports a clear error if none is found.
 - The headless browser uses MeowAI's own profile under `<home>/cache/chrome-headless`
   and never touches your normal browser profile.
-- `web_search` uses Bing News RSS as primary (~0.6 s, clean XML, no API key) raced in parallel against DuckDuckGo HTML/lite and an optional SearXNG instance (`MEOWAI_SEARX_URL`); if `TINYFISH_API_KEY` is set it calls the TinyFish TinySearch API with that key. Every result includes its `provider`. If all providers fail the tool returns a clear error the model can react to, and `web_fetch` can load a specific page directly.
-  known URL directly.
+- `web_search` is keyless by default, the same pattern desktop studios use: DuckDuckGo HTML **POST** (GET is challenged with HTTP 202, POST still returns 10 clean direct results in ~1.0–1.4 s) for general queries, Google News RSS for news intent (~0.35–1.5 s, fresh headlines with source names) merged with on-topic Bing News RSS direct URLs, an optional SearXNG instance (`MEOWAI_SEARX_URL`), and optional TinyFish TinySearch (`TINYFISH_API_KEY`). There is no shared vendor key embedded in the binary; each user can add their own key, or rely on the keyless fallbacks. Every result includes its `provider`, and Google News redirect links carry a note telling the model to cite title + source instead of fetching `news.google.com` links.
 - Tool output is untrusted text. The agent system prompt tells the model to
   report facts from results, not invent them; still review actions like writes
   or shell commands, which is why those two tools are off by default.

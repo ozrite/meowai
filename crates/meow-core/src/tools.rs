@@ -58,14 +58,14 @@ pub fn builtin_defs() -> Vec<BuiltinDef> {
             id: "builtin.web_search",
             name: "web_search",
             title: "Web search",
-            description: "Search the public web and return ranked titles, URLs and snippets. Uses TinyFish TinySearch when TINYFISH_API_KEY is configured, otherwise races Bing RSS and DuckDuckGo in parallel. Use this for current events, prices, releases and documentation lookups — anything that needs fresh internet information.",
+            description: "Search the public web and return ranked titles, URLs and snippets. General queries use DuckDuckGo (POST HTML, clean direct URLs) with Bing RSS fallback; current-events/news queries use Google News RSS merged with a few on-topic Bing publisher links; optional SearXNG fallback. Uses TinyFish TinySearch when TINYFISH_API_KEY is configured. Use this for current events, prices, releases and documentation lookups — anything that needs fresh internet information.",
             group: "Internet",
             default_enabled: true,
             parameters: || {
                 obj(
                     json!({
                         "query": { "type": "string", "description": "Search query, e.g. 'Qwen4 35B uncensored GGUF'" },
-                        "maxResults": { "type": "integer", "minimum": 1, "maximum": 10, "description": "How many results to return (default 5)" }
+                        "maxResults": { "type": "integer", "minimum": 1, "maximum": 25, "description": "How many results to return (default 8, max 25)" }
                     }),
                     &["query"],
                 )
@@ -297,7 +297,11 @@ pub async fn execute_tool(cfg: &Config, db: &Db, name: &str, arguments: Value) -
     match def.id {
         "builtin.web_search" => {
             let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let max = args.get("maxResults").and_then(|v| v.as_u64()).unwrap_or(5).clamp(1, 10) as usize;
+            let max = args
+                .get("maxResults")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(8)
+                .clamp(1, MAX_SEARCH_RESULTS as u64) as usize;
             web_search(q, max).await
         }
         "builtin.web_fetch" => web_fetch(args.get("url").and_then(|v| v.as_str()).unwrap_or("")).await,
@@ -347,7 +351,7 @@ fn normalize_url(input: &str) -> Result<String> {
 
 // ---- web_search ---------------------------------------------------------
 
-const MAX_SEARCH_RESULTS: usize = 12;
+const MAX_SEARCH_RESULTS: usize = 25;
 
 fn html_decode(s: &str) -> String {
     let mut out = s
@@ -457,6 +461,178 @@ fn snippet_field(text: &str, max: usize) -> Value {
     }
 }
 
+// -- provider: Google News RSS (reliable keyless headlines for news asks) ---
+
+/// True when the query is asking about current events / news.
+fn news_intent(query: &str) -> bool {
+    let q = query.to_lowercase();
+    const STRONG: &[&str] = &[
+        "news",
+        "headline",
+        "headlines",
+        "breaking",
+        "top stories",
+        "current events",
+        "what's happening",
+        "whats happening",
+        "what is happening",
+        "what's going on",
+        "whats going on",
+        "what is going on",
+        "world events",
+        "current affairs",
+    ];
+    if STRONG.iter().any(|k| q.contains(k)) {
+        return true;
+    }
+    let fresh = ["latest", "today", "tonight", "this week", "current", "right now", "just happened"];
+    let subject = ["world", "global", "top ", "happening", "going on", "events", "stories"];
+    fresh.iter().any(|k| q.contains(k)) && subject.iter().any(|k| q.contains(k))
+}
+
+/// Generic asks like "top world news today" map to Google News topic feeds;
+/// specific asks ("latest AI release news") use the search feed with a date window.
+fn is_generic_news_query(query: &str) -> bool {
+    let l = query.to_lowercase();
+    const GENERIC: &[&str] = &[
+        "world news",
+        "global news",
+        "international news",
+        "top news",
+        "latest news",
+        "breaking news",
+        "news today",
+        "today's news",
+        "todays news",
+        "top stories",
+        "top headlines",
+        "latest headlines",
+        "world headlines",
+        "news headlines",
+        "headlines today",
+        "current news",
+        "news worldwide",
+        "headlines worldwide",
+        "all over the world",
+        "around the world",
+        "what's going on",
+        "whats going on",
+        "what is going on",
+        "current events",
+        "happening today",
+        "happening now",
+    ];
+    GENERIC.iter().any(|t| l.contains(t))
+}
+
+fn google_news_feed_url(query: &str) -> String {
+    if is_generic_news_query(query) {
+        let l = query.to_lowercase();
+        let world = ["world", "global", "international", "worldwide", "all over", "around the"]
+            .iter()
+            .any(|k| l.contains(k));
+        if world {
+            "https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en"
+                .to_string()
+        } else {
+            "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en".to_string()
+        }
+    } else {
+        let q = format!("{} when:2d", query.trim());
+        format!(
+            "https://news.google.com/rss/search?q={}&hl=en-US&gl=US&ceid=US:en",
+            urlencoding::encode(&q)
+        )
+    }
+}
+
+fn parse_google_news_rss(xml: &str, max: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    if max == 0 {
+        return out;
+    }
+    let Ok(item_re) = Regex::new(r"(?is)<item\b[^>]*>(.*?)</item>") else {
+        return out;
+    };
+    let tag_re = |name: &str| Regex::new(&format!(r"(?is)<{name}\b[^>]*>(.*?)</{name}>")).ok();
+    let title_re = tag_re("title");
+    let link_re = tag_re("link");
+    let date_re = tag_re("pubDate");
+    let source_re = tag_re("source");
+    for caps in item_re.captures_iter(xml) {
+        let block = &caps[1];
+        let raw_title = title_re
+            .as_ref()
+            .and_then(|re| re.captures(block))
+            .map(|c| clean_text(&c[1], 240))
+            .unwrap_or_default();
+        let link = link_re
+            .as_ref()
+            .and_then(|re| re.captures(block))
+            .map(|c| html_decode(c[1].trim()))
+            .unwrap_or_default();
+        if raw_title.is_empty() || !link.starts_with("https://news.google.com/") {
+            continue;
+        }
+        let source = source_re
+            .as_ref()
+            .and_then(|re| re.captures(block))
+            .map(|c| clean_text(&c[1], 80))
+            .unwrap_or_default();
+        // Google titles usually end with " - Publisher"; drop the redundant tail.
+        let mut title = raw_title;
+        if !source.is_empty() {
+            let suffix = format!(" - {}", source);
+            if title.ends_with(&suffix) {
+                title.truncate(title.len() - suffix.len());
+            }
+        }
+        let date = date_re
+            .as_ref()
+            .and_then(|re| re.captures(block))
+            .map(|c| clean_text(&c[1], 48))
+            .unwrap_or_default();
+        let mut obj = json!({
+            "title": title.trim(),
+            "url": link,
+            "snippet": Value::Null,
+            "via": "google_news",
+        });
+        if !source.is_empty() {
+            obj["source"] = Value::String(source);
+        }
+        if !date.is_empty() {
+            obj["date"] = Value::String(date);
+        }
+        out.push(obj);
+        if out.len() >= max {
+            break;
+        }
+    }
+    out
+}
+
+async fn google_news_search(
+    client: &reqwest::Client,
+    query: &str,
+    max: usize,
+) -> Result<Vec<Value>> {
+    let url = google_news_feed_url(query);
+    let resp = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .timeout(search_timeout())
+        .send()
+        .await
+        .context("Google News RSS request failed")?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("Google News RSS HTTP {}", status.as_u16());
+    }
+    let xml = resp.text().await.context("could not read Google News RSS")?;
+    Ok(parse_google_news_rss(&xml, max))
+}
+
 // -- provider: Bing RSS (fast, keyless, clean XML) ------------------------
 
 fn parse_bing_rss(xml: &str, max: usize) -> Vec<Value> {
@@ -496,7 +672,12 @@ async fn bing_rss_search(client: &reqwest::Client, query: &str, max: usize) -> R
     let count = max.clamp(1, 50).to_string();
     let resp = client
         .get("https://www.bing.com/search")
-        .query(&[("q", query), ("format", "rss"), ("count", count.as_str())])
+        .query(&[
+            ("q", query),
+            ("format", "rss"),
+            ("count", count.as_str()),
+            ("mkt", "en-US"),
+        ])
         .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
         .timeout(search_timeout())
         .send()
@@ -579,27 +760,17 @@ async fn tinyfish_search(client: &reqwest::Client, query: &str, max: usize, key:
     Ok(parse_tinyfish(&body, max))
 }
 
-// -- provider: DuckDuckGo HTML / Lite (legacy fallback) --------------------
+// -- provider: DuckDuckGo HTML (POST; reliable, returns direct URLs) --------
 
-async fn ddg_search(client: &reqwest::Client, q: &str, max: usize) -> Result<Vec<Value>> {
-    let url = format!("https://html.duckduckgo.com/html/?q={}", urlencoding::encode(q));
-    let resp = client
-        .get(&url)
-        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-        .timeout(search_timeout())
-        .send()
-        .await
-        .context("could not reach DuckDuckGo")?;
-    let status = resp.status();
-    if !status.is_success() {
-        bail!("DuckDuckGo HTTP {}", status.as_u16());
-    }
-    let html = resp.text().await.context("could not read DuckDuckGo results")?;
-
-    let tag_re = Regex::new(r#"(?is)<a\b([^>]*)>(.*?)</a>"#)?;
-    let attr_re = Regex::new(r#"(?i)([a-z0-9_-]+)\s*=\s*"([^"]*)""#)?;
+fn parse_ddg_html(html: &str, max: usize) -> Vec<Value> {
+    let Ok(tag_re) = Regex::new(r#"(?is)<a\b([^>]*)>(.*?)</a>"#) else {
+        return Vec::new();
+    };
+    let Ok(attr_re) = Regex::new(r#"(?i)([a-z0-9_-]+)\s*=\s*"([^"]*)""#) else {
+        return Vec::new();
+    };
     let mut results: Vec<Value> = Vec::new();
-    for caps in tag_re.captures_iter(&html) {
+    for caps in tag_re.captures_iter(html) {
         let attrs = &caps[1];
         let inner = &caps[2];
         let mut class = String::new();
@@ -619,65 +790,94 @@ async fn ddg_search(client: &reqwest::Client, q: &str, max: usize) -> Result<Vec
         if title.is_empty() {
             continue;
         }
-        results.push(json!({ "title": title, "url": decode_redirect(&href), "snippet": Value::Null }));
+        results.push(json!({ "title": truncate_chars(&title, 220).0, "url": decode_redirect(&href), "snippet": Value::Null }));
         if results.len() >= max {
             break;
         }
     }
-    let snippet_re = Regex::new(r#"(?is)class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>"#)?;
-    for (i, caps) in snippet_re.captures_iter(&html).enumerate() {
-        if i >= results.len() {
-            break;
-        }
-        let text = strip_tags(&caps[1]);
-        if !text.is_empty() {
-            results[i]["snippet"] = Value::String(text);
+    if let Ok(snippet_re) = Regex::new(r#"(?is)class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>"#) {
+        for (i, caps) in snippet_re.captures_iter(html).enumerate() {
+            if i >= results.len() {
+                break;
+            }
+            let text = strip_tags(&caps[1]);
+            if !text.is_empty() {
+                results[i]["snippet"] = snippet_field(&text, 320);
+            }
         }
     }
-    if results.is_empty() {
-        let lite_url = format!("https://lite.duckduckgo.com/lite/?q={}", urlencoding::encode(q));
-        if let Ok(r) = client
-            .get(&lite_url)
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .timeout(search_timeout())
-            .send()
-            .await
-        {
-            if r.status().is_success() {
-                if let Ok(lite) = r.text().await {
-                    for caps in tag_re.captures_iter(&lite) {
-                        let attrs = &caps[1];
-                        let inner = &caps[2];
-                        if !attrs.to_ascii_lowercase().contains("result-link") {
-                            continue;
-                        }
-                        let mut href = String::new();
-                        for a in attr_re.captures_iter(attrs) {
-                            if a[1].eq_ignore_ascii_case("href") {
-                                href = a[2].to_string();
-                            }
-                        }
-                        let title = strip_tags(inner);
-                        if href.is_empty() || title.is_empty() {
-                            continue;
-                        }
-                        results.push(json!({ "title": title, "url": decode_redirect(&href), "snippet": Value::Null }));
-                        if results.len() >= max {
-                            break;
-                        }
-                    }
-                    let snip_re = Regex::new(r#"(?is)class="result-snippet"[^>]*>(.*?)</td>"#)?;
-                    for (i, caps) in snip_re.captures_iter(&lite).enumerate() {
-                        if i >= results.len() {
-                            break;
-                        }
-                        let text = strip_tags(&caps[1]);
-                        if !text.is_empty() {
-                            results[i]["snippet"] = Value::String(text);
-                        }
-                    }
-                }
+    results
+}
+
+fn parse_ddg_lite(html: &str, max: usize) -> Vec<Value> {
+    let Ok(tag_re) = Regex::new(r#"(?is)<a\b([^>]*)>(.*?)</a>"#) else {
+        return Vec::new();
+    };
+    let Ok(attr_re) = Regex::new(r#"(?i)([a-z0-9_-]+)\s*=\s*"([^"]*)""#) else {
+        return Vec::new();
+    };
+    let mut results: Vec<Value> = Vec::new();
+    for caps in tag_re.captures_iter(html) {
+        let attrs = &caps[1];
+        let inner = &caps[2];
+        if !attrs.to_ascii_lowercase().contains("result-link") {
+            continue;
+        }
+        let mut href = String::new();
+        for a in attr_re.captures_iter(attrs) {
+            if a[1].eq_ignore_ascii_case("href") {
+                href = a[2].to_string();
             }
+        }
+        let title = strip_tags(inner);
+        if href.is_empty() || title.is_empty() {
+            continue;
+        }
+        results.push(json!({ "title": truncate_chars(&title, 220).0, "url": decode_redirect(&href), "snippet": Value::Null }));
+        if results.len() >= max {
+            break;
+        }
+    }
+    if let Ok(snip_re) = Regex::new(r#"(?is)class="result-snippet"[^>]*>(.*?)</td>"#) {
+        for (i, caps) in snip_re.captures_iter(html).enumerate() {
+            if i >= results.len() {
+                break;
+            }
+            let text = strip_tags(&caps[1]);
+            if !text.is_empty() {
+                results[i]["snippet"] = snippet_field(&text, 320);
+            }
+        }
+    }
+    results
+}
+
+async fn ddg_post(client: &reqwest::Client, url: &str, q: &str, _max: usize) -> Result<String> {
+    let resp = client
+        .post(url)
+        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+        .header(reqwest::header::REFERER, "https://html.duckduckgo.com/")
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!("q={}&kl=us-en", urlencoding::encode(q)))
+        .timeout(search_timeout())
+        .send()
+        .await
+        .context("could not reach DuckDuckGo")?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("DuckDuckGo HTTP {}", status.as_u16());
+    }
+    resp.text().await.context("could not read DuckDuckGo results")
+}
+
+async fn ddg_search(client: &reqwest::Client, q: &str, max: usize) -> Result<Vec<Value>> {
+    // POST (not GET) to html.duckduckgo.com/html/ — GET is challenged with HTTP
+    // 202, while the same form POST returns clean HTML results and direct URLs.
+    let html = ddg_post(client, "https://html.duckduckgo.com/html/", q, max).await?;
+    let mut results = parse_ddg_html(&html, max);
+    if results.is_empty() {
+        if let Ok(lite) = ddg_post(client, "https://lite.duckduckgo.com/lite/", q, max).await {
+            results = parse_ddg_lite(&lite, max);
         }
     }
     Ok(results)
@@ -727,6 +927,69 @@ async fn searx_search(client: &reqwest::Client, base: &str, q: &str, max: usize)
     Ok(parse_searx(&body, max))
 }
 
+fn merge_unique_results(out: &mut Vec<Value>, items: Vec<Value>, max: usize) {
+    let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for v in out.iter() {
+        if let Some(u) = v.get("url").and_then(Value::as_str) {
+            seen_urls.insert(u.to_lowercase());
+        }
+        if let Some(t) = v.get("title").and_then(Value::as_str) {
+            seen_titles.insert(t.to_lowercase());
+        }
+    }
+    for it in items {
+        if out.len() >= max {
+            break;
+        }
+        let url = it.get("url").and_then(Value::as_str).unwrap_or("").to_lowercase();
+        let title = it.get("title").and_then(Value::as_str).unwrap_or("").to_lowercase();
+        if url.is_empty() || !seen_urls.insert(url) || !seen_titles.insert(title) {
+            continue;
+        }
+        out.push(it);
+    }
+}
+
+fn query_terms(q: &str) -> Vec<String> {
+    // Informational words carrying no topic signal in a news-style ask.
+    const STOP: &[&str] = &[
+        "the", "and", "for", "with", "from", "that", "this", "what", "whats", "what's", "going", "on",
+        "today", "todays", "today's", "latest", "breaking", "news", "headline", "headlines", "story",
+        "stories", "top", "current", "currently", "update", "updates", "worldwide", "about", "into",
+        "over", "have", "will", "when", "where", "which", "more", "most", "some", "very", "just",
+        "also", "only", "much", "many", "been", "were", "they", "them", "their", "than", "then",
+        "these", "those", "does", "doing", "around", "really", "please", "search", "fetch", "using",
+        "use", "find", "give", "bring", "short", "point", "points", "source", "sources", "names",
+        "tell", "show", "from", "all", "world", "latest", "happening", "happening", "happened",
+    ];
+    q.to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.len() >= 3 && !STOP.contains(t))
+        .map(|t| t.to_string())
+        .collect()
+}
+
+fn filter_relevant_bing(items: Vec<Value>, q: &str) -> Vec<Value> {
+    let terms = query_terms(q);
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    items
+        .into_iter()
+        .filter(|it| {
+            let hay = format!(
+                "{} {} {}",
+                it.get("title").and_then(Value::as_str).unwrap_or(""),
+                it.get("snippet").and_then(Value::as_str).unwrap_or(""),
+                it.get("url").and_then(Value::as_str).unwrap_or(""),
+            )
+            .to_lowercase();
+            terms.iter().any(|t| hay.contains(t.as_str()))
+        })
+        .collect()
+}
+
 async fn web_search(query: &str, max: usize) -> Result<Value> {
     let q = query.trim();
     if q.is_empty() {
@@ -750,38 +1013,115 @@ async fn web_search(query: &str, max: usize) -> Result<Value> {
         }
     }
 
-    // 2) Race Bing RSS + DuckDuckGo HTML in parallel; Bing preferred when both answer.
-    let (bing, ddg) = tokio::join!(bing_rss_search(&client, q, max), ddg_search(&client, q, max));
-    let mut provider: Option<&str> = None;
+    let news = news_intent(q);
+
+    // 2) Race keyless providers in parallel. News asks get Google News RSS
+    //    (fresh, reliable headlines) merged with on-topic Bing direct URLs when
+    //    useful; general asks prefer DuckDuckGo (form POST returns direct URLs,
+    //    ~1 s), then Bing RSS.
+    let (google, bing, ddg) = tokio::join!(
+        google_news_search(&client, q, max),
+        bing_rss_search(&client, q, max),
+        ddg_search(&client, q, max)
+    );
+    let mut provider: Option<String> = None;
     let mut results: Vec<Value> = Vec::new();
-    match bing {
-        Ok(r) if !r.is_empty() => {
-            provider = Some("bing");
-            results = r;
-        }
-        Ok(_) => attempts.push("bing: no results".to_string()),
-        Err(e) => attempts.push(format!("bing: {e}")),
-    }
-    if provider.is_none() {
-        match ddg {
-            Ok(r) if !r.is_empty() => {
-                provider = Some("duckduckgo");
-                results = r;
+    let google_items = match google {
+        Ok(r) => r,
+        Err(e) => {
+            if news {
+                attempts.push(format!("google_news: {e}"));
             }
-            Ok(_) => attempts.push("duckduckgo: no results".to_string()),
-            Err(e) => attempts.push(format!("duckduckgo: {e}")),
+            Vec::new()
+        }
+    };
+    let bing_items = match bing {
+        Ok(r) => r,
+        Err(e) => {
+            attempts.push(format!("bing: {e}"));
+            Vec::new()
+        }
+    };
+    let ddg_items = match ddg {
+        Ok(r) => r,
+        Err(e) => {
+            attempts.push(format!("duckduckgo: {e}"));
+            Vec::new()
+        }
+    };
+
+    if news {
+        // 1) Google News RSS headlines are current and on-topic.
+        let mut g = google_items;
+        g.truncate(max);
+        let google_used = !g.is_empty();
+        if google_used {
+            merge_unique_results(&mut results, g, max);
+        }
+        // 2) If Google is thin/empty, DuckDuckGo fills the list (direct URLs).
+        if results.is_empty() && !ddg_items.is_empty() {
+            merge_unique_results(&mut results, ddg_items.clone(), max);
+        }
+        // 3) Append a couple of on-topic direct publisher links from Bing when
+        //    Google answered (they give fetchable article URLs), or fill more
+        //    when Google was empty. Bing RSS quality is inconsistent on some
+        //    networks, so only items matching the query's topic terms are kept.
+        let before_bing = results.len();
+        let bing_rel = filter_relevant_bing(bing_items, q);
+        let bing_cap = if google_used && before_bing > 0 {
+            (before_bing + 2).min(max)
+        } else {
+            max
+        };
+        merge_unique_results(&mut results, bing_rel, bing_cap);
+        let bing_added = results.len() > before_bing;
+        let ddg_filled = !google_used && before_bing > 0;
+        provider = if google_used && bing_added {
+            Some("google_news+bing".to_string())
+        } else if google_used {
+            Some("google_news".to_string())
+        } else if ddg_filled && bing_added {
+            Some("duckduckgo+bing".to_string())
+        } else if ddg_filled {
+            Some("duckduckgo".to_string())
+        } else if bing_added {
+            Some("bing".to_string())
+        } else {
+            None
+        };
+        if results.is_empty() {
+            attempts.push("google_news/bing/duckduckgo: no news results".to_string());
+        }
+    } else {
+        // General web search: DuckDuckGo HTML POST first, Bing RSS secondary.
+        let ddg_used = !ddg_items.is_empty();
+        if ddg_used {
+            merge_unique_results(&mut results, ddg_items, max);
+        }
+        if results.is_empty() && !bing_items.is_empty() {
+            merge_unique_results(&mut results, bing_items, max);
+            if !results.is_empty() {
+                provider = Some("bing".to_string());
+            }
+        }
+        if results.is_empty() {
+            attempts.push("duckduckgo/bing: no results".to_string());
+        } else if provider.is_none() {
+            provider = Some("duckduckgo".to_string());
         }
     }
 
     // 3) Optional self-hosted SearXNG instance (MEOWAI_SEARX_URL=https://searx.example).
-    if provider.is_none() {
+    if results.is_empty() {
         if let Ok(base) = std::env::var("MEOWAI_SEARX_URL") {
             let base = base.trim().to_string();
             if !base.is_empty() {
                 match searx_search(&client, &base, q, max).await {
                     Ok(r) if !r.is_empty() => {
-                        provider = Some("searxng");
-                        results = r;
+                        merge_unique_results(&mut results, r, max);
+                        if !results.is_empty() {
+                            provider = Some("searxng".to_string());
+                        }
                     }
                     Ok(_) => attempts.push("searxng: no results".to_string()),
                     Err(e) => attempts.push(format!("searxng: {e}")),
@@ -798,7 +1138,13 @@ async fn web_search(query: &str, max: usize) -> Result<Value> {
             "note": format!("No search provider returned results ({}). Try a shorter query or fetch a known URL with web_fetch.", attempts.join("; "))
         }));
     }
-    Ok(json!({ "query": q, "provider": provider, "results": results }))
+    let mut out = json!({ "query": q, "provider": provider, "results": results });
+    if provider.as_deref().map(|p| p.contains("google_news")).unwrap_or(false) {
+        out["note"] = Value::String(
+            "Items with via=google_news link to news.google.com redirect pages: cite their title/source directly instead of web_fetch-ing those URLs. Use direct publisher URLs (via=null) when you need full article text.".to_string(),
+        );
+    }
+    Ok(out)
 }
 
 // ---- web_fetch ----------------------------------------------------------
@@ -848,13 +1194,24 @@ async fn web_fetch(url: &str) -> Result<Value> {
     } else {
         truncate_chars(raw.trim(), MAX_FETCH_CHARS)
     };
-    Ok(json!({
+    let mut out = json!({
         "url": final_url,
         "status": status,
         "contentType": ctype,
         "text": text,
         "truncated": truncated || bytes_truncated,
-    }))
+    });
+    if status >= 400 {
+        out["note"] = Value::String(format!(
+            "The site refused or failed this request (HTTP {status}); its body is an error page, not article content. Try a different source."
+        ));
+    } else if text.trim().is_empty() {
+        out["note"] = Value::String(
+            "The page returned no readable text (likely JavaScript-rendered); try the browser tool or a different source."
+                .to_string(),
+        );
+    }
+    Ok(out)
 }
 
 // ---- browser (headless Chrome) ------------------------------------------
@@ -1460,6 +1817,36 @@ mod search_tests {
     use super::*;
 
     #[test]
+    fn ddg_html_parses_results_and_snippets() {
+        let html = r#"<div class="results">
+            <div class="result"><h2 class="result__title"><a rel="nofollow" class="result__a" href="https://example.com/a?x=1&amp;y=2">Example <b>Result</b></a></h2>
+            <a class="result__snippet" href="https://example.com/a">A useful &amp; clean snippet</a></div>
+            <div class="result"><h2 class="result__title"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fb">Second</a></h2>
+            <a class="result__snippet">Second snippet</a></div>
+        </div>"#;
+        let r = parse_ddg_html(html, 10);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0]["title"], "Example Result");
+        assert_eq!(r[0]["url"], "https://example.com/a?x=1&y=2");
+        assert_eq!(r[0]["snippet"], "A useful & clean snippet");
+        assert_eq!(r[1]["url"], "https://example.org/b");
+        assert_eq!(r[1]["snippet"], "Second snippet");
+        assert_eq!(parse_ddg_html(html, 1).len(), 1);
+    }
+
+    #[test]
+    fn bing_filter_rejects_off_topic_results() {
+        let items = vec![
+            json!({"title":"WhatsApp status video","url":"https://example.com/status","snippet":"reddit tiktok"}),
+            json!({"title":"AI release news","url":"https://example.org/ai","snippet":"new open model"}),
+        ];
+        let r = filter_relevant_bing(items, "latest AI release news");
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["url"], "https://example.org/ai");
+        assert!(filter_relevant_bing(vec![], "top world news today").is_empty());
+    }
+
+    #[test]
     fn bing_rss_parses_titles_links_and_snippets() {
         let xml = r#"<?xml version="1.0"?><rss><channel>
             <item><title>First &amp; Best</title><link>https://example.com/a?x=1&amp;y=2</link>
@@ -1508,6 +1895,54 @@ mod search_tests {
         assert_eq!(r.len(), 1);
         assert_eq!(r[0]["title"], "Searx hit");
         assert_eq!(r[0]["snippet"], "Snippet text");
+    }
+
+    #[test]
+    fn google_news_rss_parses_source_and_strips_suffix() {
+        let xml = r#"<?xml version="1.0"?><rss><channel>
+            <item><title>World leaders meet on trade - Reuters</title>
+            <link>https://news.google.com/rss/articles/CBMiABC?oc=5</link>
+            <pubDate>Mon, 22 Dec 2026 09:00:00 GMT</pubDate>
+            <source url="https://www.reuters.com">Reuters</source></item>
+            <item><title>Bad link</title><link>https://example.com/direct</link></item>
+        </channel></rss>"#;
+        let r = parse_google_news_rss(xml, 10);
+        assert_eq!(r.len(), 1, "non Google News links skipped");
+        assert_eq!(r[0]["title"], "World leaders meet on trade");
+        assert_eq!(r[0]["source"], "Reuters");
+        assert_eq!(r[0]["via"], "google_news");
+        assert_eq!(r[0]["url"], "https://news.google.com/rss/articles/CBMiABC?oc=5");
+        assert_eq!(parse_google_news_rss(xml, 0).len(), 0);
+    }
+
+    #[test]
+    fn news_intent_and_feed_selection() {
+        assert!(news_intent("top world news today"));
+        assert!(news_intent("latest AI release news"));
+        assert!(news_intent("what's going on today"));
+        assert!(!news_intent("rust borrow checker docs"));
+        assert!(is_generic_news_query("top 100 news from all over the world"));
+        assert!(is_generic_news_query("breaking news today headlines worldwide"));
+        assert!(!is_generic_news_query("latest AI release news"));
+        let world = google_news_feed_url("top world news today");
+        assert!(world.contains("/topic/WORLD?"));
+        let top = google_news_feed_url("top stories today");
+        assert!(top.ends_with("/rss?hl=en-US&gl=US&ceid=US:en"));
+        let specific = google_news_feed_url("latest AI release news");
+        assert!(specific.contains("/rss/search?q=") && specific.contains("when%3A2d"));
+    }
+
+    #[test]
+    fn merge_unique_results_dedupes_and_caps() {
+        let mut out = vec![json!({"title":"A","url":"https://a.com","snippet":null})];
+        let items = vec![
+            json!({"title":"A","url":"https://a.com/x","snippet":null}),
+            json!({"title":"B","url":"https://b.com","snippet":null}),
+            json!({"title":"C","url":"https://c.com","snippet":null}),
+        ];
+        merge_unique_results(&mut out, items, 2);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1]["title"], "B");
     }
 
     #[test]

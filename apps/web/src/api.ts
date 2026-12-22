@@ -15,6 +15,14 @@ export class ApiError extends Error {
   }
 }
 
+/** The local engine connection dropped mid-reply (model unloaded / server restarted). */
+export class NetworkDropError extends Error {
+  constructor(message = 'Lost connection to the local engine before the reply finished.') {
+    super(message);
+    this.name = 'NetworkDropError';
+  }
+}
+
 export function apiBase(): string {
   const saved = localStorage.getItem(BASE_STORAGE);
   if (saved) return saved.replace(/\/+$/, '');
@@ -121,7 +129,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(contextSize ? { groupId, contextSize } : { groupId }),
     }),
-  unload: () => request<{ loaded: null }>('/api/models/unload', { method: 'POST' }),
+  unload: () =>
+    request<{ loaded: LoadedInfo | null; unloaded?: boolean; busy?: boolean; note?: string }>('/api/models/unload', {
+      method: 'POST',
+    }),
   deleteModel: (groupId: string) =>
     request<{ removed: unknown }>('/api/models/delete', { method: 'POST', body: JSON.stringify({ groupId }) }),
   resumeModel: (groupId?: string) =>
@@ -396,28 +407,36 @@ export async function streamChat(
   if (system) wire.unshift({ role: 'system', content: system });
 
   const allMessages: Record<string, unknown>[] = [...wire, ...((options.extraMessages as Record<string, unknown>[] | undefined) ?? [])];
-  const res = await fetch(`${apiBase()}/v1/chat/completions`, {
-    method: 'POST',
-    signal,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    body: JSON.stringify({
-      model,
-      messages: allMessages,
-      stream: true,
-      stream_options: { include_usage: true },
-      temperature: options.temperature ?? 0.7,
-      ...(typeof options.topP === 'number' ? { top_p: options.topP } : {}),
-      ...(typeof options.topK === 'number' && options.topK > 0 ? { top_k: options.topK } : {}),
-      ...(typeof options.repeatPenalty === 'number' ? { repeat_penalty: options.repeatPenalty } : {}),
-      ...(typeof options.seed === 'number' && options.seed >= 0 ? { seed: options.seed } : {}),
-      max_tokens: options.maxTokens ?? 1024,
-      chat_template_kwargs: { enable_thinking: options.thinking ?? false },
-      ...(options.tools?.length ? { tools: options.tools, tool_choice: 'auto' } : {}),
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${apiBase()}/v1/chat/completions`, {
+      method: 'POST',
+      signal,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        model,
+        messages: allMessages,
+        stream: true,
+        stream_options: { include_usage: true },
+        temperature: options.temperature ?? 0.7,
+        ...(typeof options.topP === 'number' ? { top_p: options.topP } : {}),
+        ...(typeof options.topK === 'number' && options.topK > 0 ? { top_k: options.topK } : {}),
+        ...(typeof options.repeatPenalty === 'number' ? { repeat_penalty: options.repeatPenalty } : {}),
+        ...(typeof options.seed === 'number' && options.seed >= 0 ? { seed: options.seed } : {}),
+        max_tokens: options.maxTokens ?? 1024,
+        chat_template_kwargs: { enable_thinking: options.thinking ?? false },
+        ...(options.tools?.length ? { tools: options.tools, tool_choice: 'auto' } : {}),
+      }),
+    });
+  } catch (e) {
+    if (signal.aborted) throw e;
+    throw new NetworkDropError(
+      'Could not reach the local engine (it may be restarting). MeowAI will retry automatically.',
+    );
+  }
   if (!res.ok) throw new ApiError(res.status, await extractError(res));
   if (!res.body) throw new Error('Streaming is not supported by this browser.');
 
@@ -462,16 +481,23 @@ export async function streamChat(
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx;
-    while ((idx = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, idx);
-      buffer = buffer.slice(idx + 1);
-      handleLine(line);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        handleLine(line);
+      }
     }
+  } catch (e) {
+    if (signal.aborted) throw e;
+    throw new NetworkDropError(
+      'The local engine stopped mid-reply (it may have been unloaded or restarted). Your chat is saved — retrying now.',
+    );
   }
   if (buffer) handleLine(buffer);
   if (!sawDone) {

@@ -8,15 +8,15 @@ use std::{
     net::TcpListener,
     process::Stdio,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use bytes::Bytes;
-use futures_util::stream::BoxStream;
+use futures_util::{stream::BoxStream, StreamExt};
 use reqwest::{header, Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -96,6 +96,22 @@ pub struct EngineInner {
     db: Arc<Db>,
     state: tokio::sync::Mutex<EngineState>,
     http: Client,
+    /// Requests currently talking to the resident llama-server (loading a
+    /// response body or streaming it). Unload waits for this to reach zero so
+    /// a model switch/manual unload never cuts an in-flight reply in half.
+    active: AtomicUsize,
+}
+
+/// Keeps the engine's active-request counter raised for the whole lifetime of
+/// an upstream request, including its streamed response body.
+struct ActiveGuard {
+    inner: Arc<EngineInner>,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.inner.active.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone)]
@@ -123,6 +139,7 @@ impl Engine {
                     loaded: None,
                 }),
                 http,
+                active: AtomicUsize::new(0),
             }),
         })
     }
@@ -155,7 +172,53 @@ impl Engine {
         let _ = std::fs::remove_file(engine_state_path(&self.inner.config));
     }
 
-    pub async fn unload(&self) {
+    fn begin_active(&self) -> ActiveGuard {
+        self.inner.active.fetch_add(1, Ordering::SeqCst);
+        ActiveGuard {
+            inner: self.inner.clone(),
+        }
+    }
+
+    fn active_requests(&self) -> usize {
+        self.inner.active.load(Ordering::SeqCst)
+    }
+
+    /// Wait until no upstream request is in flight, up to `timeout`.
+    async fn wait_activity_idle(&self, timeout: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            if self.active_requests() == 0 {
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Manual/API unload: drains in-flight requests first (never cuts a reply
+    /// mid-stream). Returns false when requests are still running after 30 s
+    /// and the model was therefore left loaded.
+    pub async fn unload(&self) -> bool {
+        let mut st = self.inner.state.lock().await;
+        if st.loaded.is_none() {
+            self.unload_locked(&mut st).await;
+            return true;
+        }
+        if !self.wait_activity_idle(Duration::from_secs(30)).await {
+            tracing::warn!(
+                active = self.active_requests(),
+                "unload skipped: requests still streaming"
+            );
+            return false;
+        }
+        self.unload_locked(&mut st).await;
+        true
+    }
+
+    /// Immediate teardown for daemon shutdown (no drain; parent is exiting).
+    pub async fn unload_now(&self) {
         let mut st = self.inner.state.lock().await;
         self.unload_locked(&mut st).await;
     }
@@ -166,7 +229,13 @@ impl Engine {
         if idle == 0 {
             return false;
         }
+        if self.active_requests() > 0 {
+            return false;
+        }
         let mut st = self.inner.state.lock().await;
+        if self.active_requests() > 0 {
+            return false;
+        }
         let Some(loaded) = st.loaded.as_ref() else {
             return false;
         };
@@ -410,7 +479,11 @@ impl Engine {
             requested_ctx.min(model_max_ctx)
         };
 
-        // Replace any resident model first (one model at a time).
+        // Replace any resident model first (one model at a time), but let an
+        // in-flight reply on the old model finish instead of killing it.
+        if !self.wait_activity_idle(Duration::from_secs(180)).await {
+            bail!("the engine is still generating with the current model; try again when it finishes");
+        }
         self.unload_locked(st).await;
 
         // Sparse MoE models that do not fit in memory get one guarded attempt
@@ -725,7 +798,7 @@ impl Engine {
         method: reqwest::Method,
         path_and_query: &str,
         body: Option<&Value>,
-    ) -> Result<(LoadedInfo, reqwest::Response)> {
+    ) -> Result<(LoadedInfo, reqwest::Response, ActiveGuard)> {
         let model = body
             .and_then(|b| b.get("model"))
             .and_then(Value::as_str)
@@ -736,8 +809,11 @@ impl Engine {
         if let Some(b) = body {
             req = req.json(b);
         }
+        // Count the request as active before it reaches llama-server so an
+        // unload/model-switch waits for the body/stream to finish.
+        let guard = self.begin_active();
         let resp = req.send().await.context("calling llama-server")?;
-        Ok((loaded, resp))
+        Ok((loaded, resp, guard))
     }
 
     pub async fn proxy_json(
@@ -746,7 +822,7 @@ impl Engine {
         path_and_query: &str,
         body: Option<&Value>,
     ) -> Result<ProxyResponse> {
-        let (_loaded, resp) = self.upstream(method, path_and_query, body).await?;
+        let (_loaded, resp, _guard) = self.upstream(method, path_and_query, body).await?;
         let status = resp.status();
         let content_type = content_type(&resp);
         let bytes = resp
@@ -765,13 +841,19 @@ impl Engine {
     /// raw SSE bytes without buffering; `stream:true` is never altered.
     pub async fn proxy_openai(&self, path: &str, body: &Value) -> Result<ProxyResponse> {
         let wants_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-        let (_loaded, resp) = self
+        let (_loaded, resp, guard) = self
             .upstream(reqwest::Method::POST, path, Some(body))
             .await?;
         let status = resp.status();
         let ctype = content_type(&resp);
         if wants_stream && status.is_success() {
-            let stream = resp.bytes_stream();
+            // Move the active-request guard into the response stream so the
+            // engine stays counted as busy until the client consumes it or
+            // disconnects (dropping the stream drops the guard).
+            let stream = resp.bytes_stream().map(move |item| {
+                let _keep = &guard;
+                item
+            });
             Ok(ProxyResponse {
                 status,
                 content_type: ctype,
@@ -792,7 +874,7 @@ impl Engine {
     }
 
     pub async fn native_get(&self, path_and_query: &str) -> Result<ProxyResponse> {
-        let (_loaded, resp) = self
+        let (_loaded, resp, _guard) = self
             .upstream(reqwest::Method::GET, path_and_query, None)
             .await?;
         let status = resp.status();

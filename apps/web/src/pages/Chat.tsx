@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, speakWav, streamChat } from "../api";
+import { api, NetworkDropError, speakWav, streamChat } from "../api";
 import { pageConversation } from "../contextPager";
 import type { AppCtx } from "../App";
 import { CatLogo, Icon } from "../components/Icons";
@@ -305,6 +305,7 @@ const AGENT_SYSTEM = [
   "You can call the provided tools whenever they help: web_search, web_fetch and browser for anything on the internet; read_file, list_dir, write_file and run_command for local files in the user's home folder; and any connected MCP tools.",
   "Work efficiently: you get at most 5 tool rounds for this reply. Start with ONE web_search (or one clear tool call). Use web_fetch only on specific result URLs that look relevant — never fetch news homepages or search pages just to browse, and fetch at most 2–3 pages total. Never call the same tool with the same arguments twice.",
   "As soon as you have enough information, STOP calling tools and write the user a clear final answer grounded in the tool results (mention sources briefly).",
+  "If the user asks for more items than you can list (for example \"top 100 news\"), do not loop: give the best items that fit in one concise reply (group or bullet them), cite sources, and add one short line that the list is capped — never repeat searches just to reach the number.",
   "Use valid JSON arguments for every tool call. Never invent tool output. If a tool fails, say briefly what failed, try one sensible alternative at most, then answer with what you have. Keep answers concise.",
 ].join(" ");
 
@@ -604,8 +605,12 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   const eject = async () => {
     setEjecting(true);
     try {
-      await api.unload();
-      ctx.toast("Model unloaded — memory freed.", "ok");
+      const res = await api.unload();
+      if (res.unloaded === false) {
+        ctx.toast(res.note || "The model is still answering a request — try again when it finishes.", "bad");
+      } else {
+        ctx.toast("Model unloaded — memory freed.", "ok");
+      }
       void ctx.refresh();
     } catch (e) {
       ctx.toast(errText(e), "bad");
@@ -664,7 +669,14 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
   );
 
   const runCompletion = useCallback(
-    async (sid: string, assistantId: string, wire: ChatMessage[], targetModelId: string, cfg: ChatSettings) => {
+    async (
+      sid: string,
+      assistantId: string,
+      wire: ChatMessage[],
+      targetModelId: string,
+      cfg: ChatSettings,
+      retry = 0,
+    ): Promise<void> => {
       const abort = new AbortController();
       setInflight({ sid, assistantId, abort });
       const metaName =
@@ -981,7 +993,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
               if (errMsg) tc.error = errMsg;
               executed++;
             }
-            const toolContent = outputJson.length > 6000 ? `${outputJson.slice(0, 6000)}… [truncated]` : outputJson;
+            const toolContent = outputJson.length > 13000 ? `${outputJson.slice(0, 13000)}… [truncated]` : outputJson;
             toolTranscript.push({ role: "tool", tool_call_id: tc.id, content: toolContent });
             patchMessage(sid, assistantId, (m) => ({ ...m, ...snapshot(true) }), { persist: true });
           }
@@ -999,6 +1011,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
         // Forced wrap-up: if the model still wanted tools after the round
         // budget (or only repeated calls), run ONE final request with tools
         // disabled so it must answer from what it already gathered.
+        let wrapUpErr: string | undefined;
         if (hitRoundLimit && !abort.signal.aborted) {
           setPhase("Writing final answer (tools paused)…");
           const wrapStart = Date.now();
@@ -1047,7 +1060,10 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             );
             cancelFlush();
             if (content.trim().length > 0) hitRoundLimit = false;
-          } catch {
+          } catch (wrapErr) {
+            if (flushTimer !== null) window.clearTimeout(flushTimer);
+            if (wrapErr instanceof NetworkDropError && !abort.signal.aborted) throw wrapErr;
+            if (!abort.signal.aborted) wrapUpErr = errText(wrapErr).slice(0, 160);
             /* aborted or failed wrap-up: the error path below reports it */
           }
         }
@@ -1079,7 +1095,7 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
               ? estOut / (durationMs / 1000)
               : undefined;
         const errorNote = hitRoundLimit
-          ? `The model used its ${MAX_TOOL_ROUNDS}-round tool budget and the forced wrap-up reply came back empty. Try a more specific request, turn Agent tools off, or raise max reply tokens.`
+          ? `The model used its ${MAX_TOOL_ROUNDS}-round tool budget and the forced wrap-up reply came back empty${wrapUpErr ? ` (${wrapUpErr})` : ""}. Try a more specific request, turn Agent tools off, or raise max reply tokens.`
           : undefined;
 
         patchMessage(
@@ -1118,7 +1134,29 @@ export default function ChatPage({ ctx }: { ctx: AppCtx }) {
             model: metaName,
           }));
         } else {
+          // The local engine dropped the stream (model unloaded/restarted or
+          // llama-server died). Reload it and rerun the turn once so a normal
+          // chat never dies with a raw "Load failed".
+          if (e instanceof NetworkDropError && retry === 0) {
+            setPhase("Reconnecting to the local engine…");
+            ctx.toast("Engine disconnected — reloading the model and retrying once…", "ok");
+            let reloaded = false;
+            try {
+              await api.unload().catch(() => undefined);
+              await api.load(targetModelId, cfg.contextSize > 0 ? cfg.contextSize : undefined);
+              reloaded = true;
+            } catch {
+              reloaded = false;
+            }
+            if (reloaded) {
+              await runCompletion(sid, assistantId, wire, targetModelId, cfg, 1);
+              return;
+            }
+          }
           let msg = errText(e);
+          if (e instanceof NetworkDropError) {
+            msg = `${msg} Send the message again to reload and continue.`;
+          }
           if (/exceed\w*\b.{0,60}\bcontext|context\s+(size|window|length)/i.test(msg)) {
             const actual = ctx.overview?.loaded?.contextSize;
             msg = `This conversation is larger than the model's context window${actual ? ` (${actual.toLocaleString()} tokens)` : ""}. Raise “Context window” in Chat settings (for example 32,768 or 65,536) or start a new chat — MeowAI will reload the model with the bigger window.`;
